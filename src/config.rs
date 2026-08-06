@@ -13,6 +13,22 @@ pub struct PeerEntry {
     pub addr: String,
 }
 
+/// A registered replicated dataset (see `dataset.rs`). Admin-authorized,
+/// like a peer — but note it only names *who may write* the dataset, via
+/// `writer_verify_key_hex`; it doesn't carry the dataset's actual content
+/// or current version. That's `DatasetManifest`, signed by the writer key
+/// this descriptor names and gossiped on its own protocol, precisely so
+/// frequent data-plane updates don't need the admin key involved every
+/// time — the admin only signs off once, on who's allowed to write.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DatasetDescriptor {
+    pub name: String,
+    /// Hex-encoded ed25519 verifying key. A `DatasetManifest` for this
+    /// dataset is only accepted if it's signed by the matching private key
+    /// (see `identity::load_or_generate_signing_key`, `dataset-init`).
+    pub writer_verify_key_hex: String,
+}
+
 /// The full cluster config: the shared swarm (pre-shared network) key, and
 /// the list of every node allowed to join. This whole struct is what gets
 /// replicated between nodes — see `protocol::ConfigSync`.
@@ -43,6 +59,11 @@ pub struct ClusterConfig {
     /// individual objects/manifests written by an authorized writer.
     pub admin_verify_key_hex: String,
     pub peers: Vec<PeerEntry>,
+    /// Registered datasets this cluster replicates (see `dataset.rs`).
+    /// `#[serde(default)]` so a `cluster.toml` written before this field
+    /// existed still loads fine, with an empty dataset list.
+    #[serde(default)]
+    pub datasets: Vec<DatasetDescriptor>,
     /// Hex-encoded ed25519 signature over the canonical bytes of this
     /// config (everything above, with `signature` itself excluded).
     #[serde(default)]
@@ -59,7 +80,8 @@ impl ClusterConfig {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         let raw = toml::to_string_pretty(self).context("serializing config")?;
-        std::fs::write(path, raw).with_context(|| format!("writing config to {}", path.display()))
+        crate::fsutil::write_private_atomic(path, raw.as_bytes())
+            .with_context(|| format!("writing config to {}", path.display()))
     }
 
     /// Bytes that get signed / verified. Signature field is zeroed out so
@@ -115,6 +137,17 @@ impl ClusterConfig {
             .map_err(|_| anyhow!("object key must be exactly 32 bytes"))
     }
 
+    /// Registered writer key for a dataset by name, if it's been
+    /// `add-dataset`'d. This is the trust anchor `DatasetManifest::verify`
+    /// checks against — a manifest doesn't self-declare its own signer the
+    /// way `ClusterConfig` does (see `dataset.rs`).
+    pub fn dataset_writer_key(&self, name: &str) -> Option<&str> {
+        self.datasets
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.writer_verify_key_hex.as_str())
+    }
+
     /// Merge an incoming config learned from a peer. Only replaces `self`
     /// if the incoming one is newer AND verifies against its own embedded
     /// admin key. Returns true if we adopted it.
@@ -150,6 +183,7 @@ pub fn new_cluster(admin_key: &SigningKey) -> ClusterConfig {
         object_key_hex: hex::encode(object_key_bytes),
         admin_verify_key_hex: hex::encode(admin_key.verifying_key().to_bytes()),
         peers: Vec::new(),
+        datasets: Vec::new(),
         signature_hex: None,
     };
     cfg.sign(admin_key);

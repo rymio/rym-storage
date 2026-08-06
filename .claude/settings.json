@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo --version)",
+      "Bash(cargo build *)",
+      "Bash(cargo clippy *)",
+      "Bash(./target/debug/rym-storage init *)",
+      "Bash(nohup ./target/debug/rym-storage run --data-dir /private/tmp/claude-501/-Users-rob-Desktop-rym-storage/41f25257-6cd3-4cbb-b449-38a7fc003a4b/scratchpad/rym-test/node-a --listen /ip4/127.0.0.1/tcp/4101 --api-listen 127.0.0.1:8801 --api-token testtoken123)",
+      "Bash(echo \"PID: $!\")",
+      "Bash(curl -s -o /dev/null -w \"healthz: %{http_code}\\\\n\" http://127.0.0.1:8801/healthz)",
+      "Bash(./target/debug/rym-storage join *)",
+      "Bash(./target/debug/rym-storage add-peer *)",
+      "Bash(sed -n '1407,1440p' ~/.cargo/registry/src/*/libp2p-swarm-0.44.2/src/lib.rs *)",
+      "Bash(pkill -f 'rym-storage run --data-dir /private/tmp/claude-501/-Users-rob-Desktop-rym-storage/41f25257-6cd3-4cbb-b449-38a7fc003a4b/scratchpad/rym-test')"
+    ],
+    "additionalDirectories": [
+      "/Users/rob/.cargo/registry/src/*/libp2p-swarm-0.44.2/src"
+    ]
+  }
+}

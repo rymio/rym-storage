@@ -3,22 +3,39 @@
 Self-controlled encrypted object storage, distributed over a private libp2p
 swarm. Built as a deliberate alternative to IPFS (public DHT, no
 encryption-by-default, pinning is your problem) and MinIO (an S3-compatible
-service you inherit the full admin/auth/console surface of). Nothing here
-talks to a public network, a bootstrap node, or a third-party service.
 
-If you're picking this up in Claude Code: the whole project is small enough
-to read end to end (~700 lines across 6 files). Start with "Architecture"
-below, then `src/main.rs` — everything else hangs off it.
 
-## Status
+Builds and runs; no automated test suite yet, but manually exercised end
+to end, repeatedly, on localhost:
 
-Builds and runs. Manually smoke-tested: `init` → `run` → HTTP `PUT`/`GET`/
-`HEAD` round-trip works, auth rejection works. NOT tested: multi-node
-config replication in practice (the logic is implemented and reviewed but
-only exercised on a single node so far), network blob fetch across nodes
-(implemented with peer-fallback + timeout handling, untested against a
-real second node), and the `join`/`add-peer` flow end-to-end. Do that
-next if you continue this.
+- **Single node**: `init` → `run` → HTTP `PUT`/`GET`/`HEAD` round-trip,
+  auth rejection, malformed/oversized-hash rejection, path-traversal
+  attempts.
+- **Multi-node** (2 and 3 nodes): `init` → `join` → `add-peer` → `run`,
+  config-sync propagation, bidirectional cross-node `GET` over the blob
+  protocol, a node independently restarting and re-establishing the
+  cluster on its own, and a third node added after the fact picking up
+  the full peer list — including peers it was never directly told about
+  — purely by cascading through config-sync.
+- **Dataset replication (phase 1 — see "Dataset replication" below)**:
+  `dataset-init` → `add-dataset` → `dataset-publish` → gossip adoption on
+  a second node, a version bump propagating without restarting either
+  side, and a tampered/forged manifest being rejected rather than
+  silently accepted.
+
+That process caught, and this codebase now has fixes for, real bugs
+rather than just untested paths — most notably `libp2p::swarm::Config`
+defaulting `idle_connection_timeout` to zero (every peer connection was
+being torn down within milliseconds of forming and never retried, so
+cross-node `GET` and config-sync were silently no-ops), the peer-list
+isolation issue described under "Bootstrap UX" below, world-readable key
+material, non-atomic config writes, and a running node having no way to
+notice `add-peer`/`dataset-publish` run against its own data-dir.
+
+Not yet exercised: a real multi-machine deployment (only localhost so
+far), admin-key rotation, and object deletion/GC (not implemented — see
+Known limitations). Dataset replication phase 1 has no filesystem watcher
+and no materializer yet — see "Dataset replication."
 
 ## Design goals (why it looks like this)
 
@@ -79,10 +96,12 @@ needs to reason about concurrent mutation of cluster state.
 
 | File | Responsibility |
 |---|---|
-| `main.rs` | CLI (`init`/`join`/`add-peer`/`run`), transport/swarm setup, the event loop, network blob-fetch retry logic |
-| `config.rs` | `ClusterConfig`: signed + versioned swarm key, object key, peer list. Load/save/sign/verify/merge |
-| `identity.rs` | Persistent node keypair (libp2p identity) and admin signing key, generated on first use |
-| `protocol.rs` | Wire message types for the two request-response protocols |
+| `main.rs` | CLI (`init`/`join`/`add-peer`/`dataset-init`/`add-dataset`/`dataset-publish`/`run`), transport/swarm setup, the event loop, network blob-fetch retry logic |
+| `config.rs` | `ClusterConfig`: signed + versioned swarm key, object key, peer list, dataset descriptors. Load/save/sign/verify/merge |
+| `dataset.rs` | `DatasetManifest`: signed + versioned path→hash map for a replicated dataset (see "Dataset replication") |
+| `identity.rs` | Persistent node keypair (libp2p identity), admin signing key, and per-dataset writer keys, generated on first use |
+| `fsutil.rs` | Atomic, owner-only-permission file writes — used for every file under a data-dir that carries key material or signed state |
+| `protocol.rs` | Wire message types for the three request-response protocols |
 | `storage.rs` | `BlobStore` (content-addressed local disk storage) + encrypt/decrypt helpers |
 | `api.rs` | HTTP API: routes, auth, translating HTTP calls into `ApiCommand`s |
 
@@ -101,6 +120,28 @@ Every `ClusterConfig` is signed by the admin key and carries the admin's
 if the signature checks out against the verify key already baked into its
 own config — a malicious peer can't just broadcast a higher `version`
 with peers of its choosing.
+
+### On-disk persistence
+
+Everything under `--data-dir` that carries key material or signed cluster
+state (`admin.key`, `node_identity.key`, `cluster.toml`) is written
+owner-only (`0600`) and atomically — a temp file in the same directory,
+written and `chmod`'d, then `rename`'d over the target (see
+`fsutil::write_private_atomic`). That means: other local users on the box
+can't read the swarm key / object key / admin key off disk, and a crash
+or kill mid-write can never leave a truncated `cluster.toml` that fails
+to parse on the next `run` — the rename is atomic, so the file is either
+the old complete version or the new complete version, never a partial
+write.
+
+A running node also polls `cluster.toml`'s mtime every 5s and adopts
+out-of-band changes it verifies (same acceptance rule as a peer-synced
+config: newer version, valid signature). This specifically covers running
+`add-peer` directly against a node's own data-dir while that node is
+already `run`ning — which the CLI reference above describes as the normal
+way to do it — since otherwise the running process has no way to learn
+about a change made straight to its own file on disk (it isn't a peer of
+itself, so it never receives its own edit via config-sync).
 
 **What this does NOT protect against:** a compromised node that's
 legitimately in the cluster can read every object (it has the object
@@ -131,6 +172,42 @@ talks to B (or B talks to A), B pulls A's config, verifies it, adopts it,
 and starts dialing whatever peers it just learned about. This cascades
 through the whole connected graph within a couple of sync intervals.
 
+## Dataset replication
+
+**Phase 1 of a larger design — see the module docs at the top of
+`dataset.rs`.** This layers a named, mutable, replicated pointer on top of
+the otherwise-immutable content-addressed blob store, for things like
+sigs.au's database files that need to exist as a durable, current copy on
+every node, not just be fetchable-on-demand from wherever they were
+originally written.
+
+- A **dataset** is admin-authorized, like a peer: `add-dataset` registers
+  a `{name, writer_verify_key_hex}` pair into `ClusterConfig.datasets`,
+  which rides along on the existing config-sync gossip for free. The admin
+  key is only involved here, once — not on every subsequent update.
+- A **manifest** (`path → content hash`, versioned, signed by the
+  dataset's *writer* key — not the admin key) is the mutable pointer
+  itself. It gossips on its own protocol, `dataset-sync`, structurally
+  identical to config-sync: request `{dataset_name, our_version}` on
+  connect and every 30s per connected peer, reply with `Some(manifest)` if
+  newer, adopt-if-newer-and-verifies on receipt. A node's own live
+  `cluster.toml`-style reload also applies to manifests — `dataset-publish`
+  run against a node's own already-`run`ning data-dir is picked up within
+  ~5s, no restart needed, same as `add-peer` is (see "On-disk persistence"
+  above).
+- **What phase 1 does NOT do yet**: no filesystem watcher (`dataset-publish`
+  is manual/scripted for now), and no materializer — a node that adopts a
+  newer manifest verifies and persists it, but doesn't fetch the blobs it
+  references or write them to a local file path. The blobs are already
+  fetchable cross-node via the existing blob protocol/`GET` endpoint (same
+  peer-fallback logic as any other object) — adopting nodes just don't do
+  that fetch-and-write automatically yet. Next up: a poll-and-debounce
+  watcher (deliberately not the `notify` crate — see module docs for why)
+  producing SQLite-consistent snapshots via `VACUUM INTO`, then the
+  fetch-missing-blobs-and-write-to-disk materializer, then retention/GC
+  (the blob store has no delete yet, so every published version's blob
+  accumulates forever until that lands).
+
 ## CLI reference
 
 ```
@@ -146,15 +223,36 @@ rym-storage join --data-dir DIR --swarm-key HEX --object-key HEX \
     this node connects to any existing member (see add-peer below).
 
 rym-storage add-peer --data-dir DIR --peer-id ID --addr MULTIADDR
+                      [--self-addr MULTIADDR]
     Requires admin.key in DIR. Adds a peer, bumps version, re-signs.
     Run this against any node that already has admin.key — typically
-    the node you ran `init` on.
+    the node you ran `init` on. --self-addr registers *this* node's own
+    dialable address in the peer list, the first time it's missing —
+    without it, config-sync propagates a peer list that never mentions
+    this node, and anyone who syncs it has no way to dial back here
+    after their own restart (see "Bringing up a 2-node cluster" below).
+
+rym-storage dataset-init --data-dir DIR --name NAME
+    Generates this dataset's writer signing key locally (in DIR). Prints
+    the writer-verify-key for the admin to register with add-dataset. Run
+    wherever you'll `dataset-publish` from — see "Dataset replication".
+
+rym-storage add-dataset --data-dir DIR --name NAME --writer-verify-key HEX
+    Admin-authorized (requires admin.key), like add-peer. Registers the
+    dataset in the cluster config; replicates via config-sync.
+
+rym-storage dataset-publish --data-dir DIR --name NAME
+                             --file LOCAL_PATH:REL_PATH [--file ... repeatable]
+    Requires this dataset's writer key (dataset-init) and the dataset to
+    already be registered (add-dataset, synced here). Encrypts+stores each
+    file, signs a new manifest version naming ALL of them (full
+    replacement, not a diff), saves it locally.
 
 rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]
                  [--api-listen 127.0.0.1:8787] [--api-token TOKEN]
     Starts the node: libp2p swarm (dials configured peers, serves blob
-    + config-sync protocols) and the HTTP API. --api-token is required
-    unless RYM_API_TOKEN is set in the environment.
+    + config-sync + dataset-sync protocols) and the HTTP API. --api-token
+    is required unless RYM_API_TOKEN is set in the environment.
 ```
 
 ### Bringing up a 2-node cluster
@@ -170,8 +268,10 @@ rym-storage join --data-dir ./node-b \
 # note B's printed peer id
 
 # Back on node A's machine (needs admin.key, which only exists in ./node-a):
+# --self-addr registers A's own address too, not just B's — see below for why.
 rym-storage add-peer --data-dir ./node-a \
-    --peer-id <B's peer id> --addr /ip4/<B's IP>/tcp/4001
+    --peer-id <B's peer id> --addr /ip4/<B's IP>/tcp/4001 \
+    --self-addr /ip4/<A's IP>/tcp/4001
 
 # Start both:
 rym-storage run --data-dir ./node-a --listen /ip4/0.0.0.0/tcp/4001 \
@@ -180,13 +280,16 @@ rym-storage run --data-dir ./node-b --listen /ip4/0.0.0.0/tcp/4002 \
     --api-token $TOKEN
 ```
 
-A also needs to know how to reach B, or B needs to dial A — currently
-only A's `add-peer` was run, which tells *the cluster* about B, but B's
-own config still starts with an empty peer list until it syncs. In
-practice: also run `add-peer` for A's own address against B once B is up
-(or just have B dial A directly first — B will get A's full peer list,
-including itself, via the first config-sync). Worth smoothing over — see
-Known limitations.
+Pass `--self-addr` on that `add-peer` call. `init` starts a node with an
+empty peer list, and `add-peer` only ever adds "the other guy" — so
+without `--self-addr`, A never appears in its own peer list, and that
+peer list is exactly what gets replicated wholesale to B via
+config-sync. B would end up with a config that never mentions A, so on
+B's *own* next restart (independent of A) it dials nobody and stays
+permanently disconnected — the one working connection would have
+existed only because A happened to dial B first on that initial run.
+With `--self-addr`, A's entry rides along in the same synced config, so
+either node can dial the other after any restart, in any order.
 
 ## HTTP API reference
 
@@ -229,11 +332,16 @@ No auth required. `200 ok`.
 
 Roughly in priority order if you're picking this back up:
 
-1. **Bootstrap UX for new clusters is clunky** (see the 2-node walkthrough
-   above — both sides need `add-peer`'d or one needs to dial the other
-   directly). Consider a `rym-storage add-peer` that also writes a
-   reciprocal entry, or a `--bootstrap-peer` flag on `join`/`run` for
-   "dial this address once even if it's not in my config yet."
+1. ~~**Bootstrap UX for new clusters is clunky**~~ Fixed: `add-peer`
+   now takes an optional `--self-addr` to register the admin node's own
+   address alongside the peer being added (see the 2-node walkthrough
+   above), so the peer list that replicates via config-sync mentions
+   every member, in both directions, from the start. Still manual (the
+   operator has to remember to pass it, and it's not auto-detected) —
+   a `--bootstrap-peer` flag on `join`/`run` for "dial this address once
+   even if it's not in my config yet" would remove the last bit of
+   manual coordination, but the permanent-isolation failure mode this
+   used to cause is gone.
 2. **No admin-key rotation support.** Changing `admin.key` currently
    means every node needs a fresh `join` (their embedded
    `admin_verify_key_hex` is what gates config replication). A proper
@@ -245,15 +353,20 @@ Roughly in priority order if you're picking this back up:
    in `cfg.peers` that aren't yet connected.
 4. **No object deletion/GC.** Blobs accumulate forever. Fine for now,
    won't be eventually.
-5. **No integration/multi-node test yet** — see "Status" above. Spin up
-   two `run` processes on localhost with different ports/data-dirs and
-   verify config-sync + cross-node GET actually work as designed.
+5. **No automated test suite.** Everything under "Status" above has been
+   verified by hand, repeatedly, but there's no `cargo test` codifying
+   any of it yet — regressions would currently only surface by re-running
+   the manual walkthroughs.
 6. **`ClusterConfig` uses TOML for its signable byte representation**
    (see the comment in `config.rs::signable_bytes`) — stable enough
    within this codebase but not a canonical encoding; don't reuse the
    signature scheme cross-language without switching to something
    explicitly canonical (e.g. a fixed manual byte layout or CBOR with a
    deterministic-encoding library).
+7. **Dataset replication (see "Dataset replication" above) is phase 1
+   only** — no filesystem watcher, no materializer (adopted manifests
+   aren't fetched-and-written to a local file path yet), no retention/GC
+   for old dataset versions.
 
 ## Building
 
@@ -267,3 +380,7 @@ up newer minimum-Rust-version releases over time — not a problem with
 this code, just pin the offending crate(s) with `cargo update -p <crate>
 --precise <older-version>` until it builds. Shouldn't come up on a
 current toolchain.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

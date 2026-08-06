@@ -1,4 +1,5 @@
 use crate::config::ClusterConfig;
+use crate::dataset::DatasetManifest;
 use serde::{Deserialize, Serialize};
 
 /// "Give me the object stored under this content hash." Hash is blake3 of
@@ -29,4 +30,20 @@ pub struct ConfigSyncRequest {
 pub struct ConfigSyncResponse {
     /// Some(cfg) if the responder's version is newer than `our_version`.
     pub newer_config: Option<ClusterConfig>,
+}
+
+/// Same idea as `ConfigSyncRequest`, scoped to one dataset (see
+/// `dataset.rs`). Sent once per known dataset, per peer, on connect and
+/// periodically — a node with no datasets registered sends none of these.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetSyncRequest {
+    pub dataset_name: String,
+    pub our_version: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetSyncResponse {
+    /// Some(manifest) if the responder's version for this dataset is newer
+    /// than `our_version`.
+    pub newer_manifest: Option<DatasetManifest>,
 }

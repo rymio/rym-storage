@@ -1,12 +1,15 @@
 mod api;
 mod config;
+mod dataset;
+mod fsutil;
 mod identity;
 mod protocol;
 mod storage;
 
 use crate::api::{ApiCommand, ApiState};
 use anyhow::{anyhow, Context, Result};
-use config::{ClusterConfig, PeerEntry};
+use config::{ClusterConfig, DatasetDescriptor, PeerEntry};
+use dataset::DatasetManifest;
 use futures::StreamExt;
 use libp2p::{
     core::upgrade,
@@ -17,7 +20,10 @@ use libp2p::{
     swarm::{NetworkBehaviour, SwarmEvent},
     tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, Transport,
 };
-use protocol::{BlobRequest, BlobResponse, ConfigSyncRequest, ConfigSyncResponse};
+use protocol::{
+    BlobRequest, BlobResponse, ConfigSyncRequest, ConfigSyncResponse, DatasetSyncRequest,
+    DatasetSyncResponse,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -25,15 +31,18 @@ use tokio::sync::{mpsc, oneshot};
 
 const BLOB_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/blob/1.0.0");
 const CONFIG_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/config-sync/1.0.0");
+const DATASET_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/dataset-sync/1.0.0");
 
 #[derive(NetworkBehaviour)]
 struct RymBehaviour {
     identify: identify::Behaviour,
     blobs: request_response::cbor::Behaviour<BlobRequest, BlobResponse>,
     config_sync: request_response::cbor::Behaviour<ConfigSyncRequest, ConfigSyncResponse>,
+    dataset_sync: request_response::cbor::Behaviour<DatasetSyncRequest, DatasetSyncResponse>,
 }
 
 struct Paths {
+    root: PathBuf,
     node_key: PathBuf,
     admin_key: PathBuf,
     config: PathBuf,
@@ -48,7 +57,20 @@ impl Paths {
             admin_key: root.join("admin.key"),
             config: root.join("cluster.toml"),
             blobs_dir: root.join("blobs"),
+            root,
         }
+    }
+
+    fn dataset_dir(&self, name: &str) -> PathBuf {
+        self.root.join("datasets").join(name)
+    }
+
+    fn dataset_manifest_path(&self, name: &str) -> PathBuf {
+        self.dataset_dir(name).join("manifest.toml")
+    }
+
+    fn dataset_writer_key_path(&self, name: &str) -> PathBuf {
+        self.dataset_dir(name).join("writer.key")
     }
 }
 
@@ -59,13 +81,32 @@ fn print_usage() {
          rym-storage init [--data-dir DIR]\n      \
          Generate a node identity, a fresh admin key + cluster config (version 0,\n      \
          empty peer list, random swarm key). Run once per NEW cluster.\n\n  \
-         rym-storage join --data-dir DIR --swarm-key HEX --admin-verify-key HEX\n      \
+         rym-storage join --data-dir DIR --swarm-key HEX --object-key HEX\n      \
+         --admin-verify-key HEX\n      \
          Set up a node that will join an EXISTING cluster. Generates only a node\n      \
          identity; the config's peer list is filled in via add-peer / config-sync.\n\n  \
          rym-storage add-peer --data-dir DIR --peer-id ID --addr MULTIADDR\n      \
+         [--self-addr MULTIADDR]\n      \
          Requires admin.key to be present in DIR. Bumps config version, adds the\n      \
          peer, re-signs. Other nodes pick this up automatically via config-sync\n      \
-         next time they connect to this node (or any node that has synced with it).\n\n  \
+         next time they connect to this node (or any node that has synced with it).\n      \
+         --self-addr registers THIS node's own dialable address the first time it's\n      \
+         missing from the peer list — without it, a newly-added peer has no way to\n      \
+         dial back to this node after its own restart.\n\n  \
+         rym-storage dataset-init --data-dir DIR --name NAME\n      \
+         Generates this dataset's writer signing key locally. Prints the writer-\n      \
+         verify-key for the admin to register with add-dataset. Run wherever you'll\n      \
+         `dataset-publish` from.\n\n  \
+         rym-storage add-dataset --data-dir DIR --name NAME --writer-verify-key HEX\n      \
+         Admin-authorized (requires admin.key), like add-peer. Registers the dataset\n      \
+         in the cluster config, replicates via config-sync like everything else in it.\n\n  \
+         rym-storage dataset-publish --data-dir DIR --name NAME\n      \
+         --file LOCAL_PATH:REL_PATH [--file ... repeatable]\n      \
+         Requires this dataset's writer key (dataset-init) and the dataset to already\n      \
+         be registered (add-dataset, synced here). Encrypts+stores each file, signs a\n      \
+         new manifest version naming ALL of them (full replacement, not a diff), saves\n      \
+         it locally. A `run`ning node on this data-dir picks it up within ~5s; other\n      \
+         nodes get it via dataset-sync once they resync with this one.\n\n  \
          rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]\n      \
          [--api-listen 127.0.0.1:8787] [--api-token TOKEN]\n      \
          Start the node: listen, dial every peer in the config, serve blobs and\n      \
@@ -85,6 +126,9 @@ async fn main() -> Result<()> {
         "init" => cmd_init(&args)?,
         "join" => cmd_join(&args)?,
         "add-peer" => cmd_add_peer(&args)?,
+        "dataset-init" => cmd_dataset_init(&args)?,
+        "add-dataset" => cmd_add_dataset(&args)?,
+        "dataset-publish" => cmd_dataset_publish(&args)?,
         "run" => cmd_run(&args).await?,
         _ => print_usage(),
     }
@@ -100,13 +144,24 @@ fn arg_value(args: &[String], flag: &str, default: Option<&str>) -> Result<Strin
         .ok_or_else(|| anyhow!("missing required flag {flag}"))
 }
 
+/// Like `arg_value`, but collects every occurrence of a repeatable flag
+/// instead of just the first — used by `dataset-publish --file` (one per
+/// file in the dataset).
+fn arg_values(args: &[String], flag: &str) -> Vec<String> {
+    args.iter()
+        .zip(args.iter().skip(1))
+        .filter(|(a, _)| a.as_str() == flag)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
 fn cmd_init(args: &[String]) -> Result<()> {
     let data_dir = arg_value(args, "--data-dir", Some("./data"))?;
     let paths = Paths::new(&data_dir);
     std::fs::create_dir_all(&data_dir)?;
 
     let node_key = identity::load_or_generate_node_key(&paths.node_key)?;
-    let admin_key = identity::load_or_generate_admin_key(&paths.admin_key)?;
+    let admin_key = identity::load_or_generate_signing_key(&paths.admin_key)?;
     let cfg = config::new_cluster(&admin_key);
     cfg.save(&paths.config)?;
 
@@ -145,6 +200,7 @@ fn cmd_join(args: &[String]) -> Result<()> {
         object_key_hex,
         admin_verify_key_hex,
         peers: Vec::new(),
+        datasets: Vec::new(),
         signature_hex: None,
     };
     cfg.save(&paths.config)?;
@@ -162,11 +218,14 @@ fn cmd_add_peer(args: &[String]) -> Result<()> {
     let data_dir = arg_value(args, "--data-dir", None)?;
     let peer_id = arg_value(args, "--peer-id", None)?;
     let addr = arg_value(args, "--addr", None)?;
+    let self_addr = arg_value(args, "--self-addr", None).ok();
     let paths = Paths::new(&data_dir);
 
-    let admin_key = identity::load_or_generate_admin_key(&paths.admin_key).context(
+    let admin_key = identity::load_or_generate_signing_key(&paths.admin_key).context(
         "add-peer requires admin.key to be present (run `init` first, on the admin's machine)",
     )?;
+    let node_key = identity::load_or_generate_node_key(&paths.node_key)?;
+    let local_peer_id = libp2p::PeerId::from(node_key.public()).to_string();
     let mut cfg = ClusterConfig::load(&paths.config)?;
     cfg.verify()
         .context("existing config's signature doesn't verify — refusing to build on it")?;
@@ -178,12 +237,165 @@ fn cmd_add_peer(args: &[String]) -> Result<()> {
         peer_id: peer_id.clone(),
         addr: addr.clone(),
     });
+
+    // The peer list is what gets replicated wholesale to every node via
+    // config-sync (see merge_incoming). init() starts with an empty peer
+    // list and add-peer only ever adds "the other guy" — so unless this
+    // node (the one holding admin.key) also registers itself, the synced
+    // config a peer like `peer_id` ends up with won't mention this node at
+    // all. That peer would then dial nobody on its next restart (its own
+    // entry is skipped in the dial loop) and stay permanently disconnected
+    // from the cluster. Register self here, once, the first time it's
+    // missing, so every synced config carries a dialable address for every
+    // member, in both directions.
+    let self_registered = match &self_addr {
+        Some(self_addr) if !cfg.peers.iter().any(|p| p.peer_id == local_peer_id) => {
+            cfg.peers.push(PeerEntry {
+                peer_id: local_peer_id.clone(),
+                addr: self_addr.clone(),
+            });
+            true
+        }
+        _ => false,
+    };
+
     cfg.version += 1;
     cfg.sign(&admin_key);
     cfg.save(&paths.config)?;
 
     println!("Added peer {peer_id} @ {addr}, config now at version {}", cfg.version);
     println!("It will replicate to other nodes via config-sync once they connect to this one.");
+    if self_registered {
+        println!(
+            "Also registered this node ({local_peer_id}) @ {} in the peer list, so {peer_id} \
+             (and any future peer) can dial back to it after its own restart.",
+            self_addr.as_deref().unwrap_or_default()
+        );
+    } else if !cfg.peers.iter().any(|p| p.peer_id == local_peer_id) {
+        println!(
+            "⚠ this node ({local_peer_id}) is not itself in the peer list — other nodes won't \
+             be able to dial back to it once they restart. Re-run with --self-addr <this node's \
+             dialable multiaddr> to fix that."
+        );
+    }
+    Ok(())
+}
+
+fn cmd_dataset_init(args: &[String]) -> Result<()> {
+    let data_dir = arg_value(args, "--data-dir", None)?;
+    let name = arg_value(args, "--name", None)?;
+    let paths = Paths::new(&data_dir);
+    std::fs::create_dir_all(paths.dataset_dir(&name))?;
+
+    let writer_key = identity::load_or_generate_signing_key(&paths.dataset_writer_key_path(&name))?;
+
+    println!("Initialized writer key for dataset '{name}' in {data_dir}");
+    println!("  writer-verify-key: {}", hex::encode(writer_key.verifying_key().to_bytes()));
+    println!("  Register it on the admin node with:");
+    println!(
+        "    rym-storage add-dataset --data-dir <admin-data-dir> --name {name} \\\n      \
+         --writer-verify-key {}",
+        hex::encode(writer_key.verifying_key().to_bytes())
+    );
+    Ok(())
+}
+
+fn cmd_add_dataset(args: &[String]) -> Result<()> {
+    let data_dir = arg_value(args, "--data-dir", None)?;
+    let name = arg_value(args, "--name", None)?;
+    let writer_verify_key_hex = arg_value(args, "--writer-verify-key", None)?;
+    let paths = Paths::new(&data_dir);
+
+    let admin_key = identity::load_or_generate_signing_key(&paths.admin_key).context(
+        "add-dataset requires admin.key to be present (run `init` first, on the admin's machine)",
+    )?;
+    let mut cfg = ClusterConfig::load(&paths.config)?;
+    cfg.verify()
+        .context("existing config's signature doesn't verify — refusing to build on it")?;
+
+    if cfg.datasets.iter().any(|d| d.name == name) {
+        return Err(anyhow!("dataset '{name}' already registered"));
+    }
+    cfg.datasets.push(DatasetDescriptor {
+        name: name.clone(),
+        writer_verify_key_hex: writer_verify_key_hex.clone(),
+    });
+    cfg.version += 1;
+    cfg.sign(&admin_key);
+    cfg.save(&paths.config)?;
+
+    println!(
+        "Registered dataset '{name}' (writer key {writer_verify_key_hex}), cluster config now at version {}",
+        cfg.version
+    );
+    println!("It will replicate to other nodes via config-sync once they connect to this one.");
+    Ok(())
+}
+
+fn cmd_dataset_publish(args: &[String]) -> Result<()> {
+    let data_dir = arg_value(args, "--data-dir", None)?;
+    let name = arg_value(args, "--name", None)?;
+    let paths = Paths::new(&data_dir);
+
+    let cfg = ClusterConfig::load(&paths.config)?;
+    if cfg.signature_hex.is_some() {
+        cfg.verify()
+            .context("cluster config signature invalid — refusing to publish against it")?;
+    }
+    if !cfg.datasets.iter().any(|d| d.name == name) {
+        return Err(anyhow!(
+            "dataset '{name}' isn't registered in this node's cluster config — run \
+             `add-dataset` (on the admin node) first, and let it sync here"
+        ));
+    }
+    let object_key = cfg.object_key()?;
+    let writer_key = identity::load_or_generate_signing_key(&paths.dataset_writer_key_path(&name))
+        .context("dataset-publish requires this dataset's writer key — run `dataset-init` first")?;
+
+    let file_specs = arg_values(args, "--file");
+    if file_specs.is_empty() {
+        return Err(anyhow!("at least one --file LOCAL_PATH:REL_PATH is required"));
+    }
+
+    let blob_store = storage::BlobStore::new(&paths.blobs_dir)?;
+    let mut entries = Vec::with_capacity(file_specs.len());
+    for spec in &file_specs {
+        let (local_path, rel_path) = spec
+            .split_once(':')
+            .ok_or_else(|| anyhow!("--file must be LOCAL_PATH:REL_PATH, got '{spec}'"))?;
+        let bytes = std::fs::read(local_path).with_context(|| format!("reading {local_path}"))?;
+        let mtime_unix = std::fs::metadata(local_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hash = storage::seal_and_store(&blob_store, &object_key, &bytes)?;
+        entries.push(dataset::ManifestEntry {
+            path: rel_path.to_string(),
+            hash,
+            size: bytes.len() as u64,
+            mtime_unix,
+        });
+    }
+
+    let manifest_path = paths.dataset_manifest_path(&name);
+    let mut manifest =
+        DatasetManifest::load(&manifest_path).unwrap_or_else(|_| DatasetManifest::new(name.clone()));
+    manifest.version += 1;
+    manifest.entries = entries;
+    manifest.sign(&writer_key);
+    manifest.save(&manifest_path)?;
+
+    println!(
+        "Published dataset '{name}' version {} ({} file(s))",
+        manifest.version,
+        manifest.entries.len()
+    );
+    println!(
+        "A `run`ning node on this data-dir will pick it up within ~5s; other nodes get it \
+         via dataset-sync once they resync with this one."
+    );
     Ok(())
 }
 
@@ -203,8 +415,24 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     if cfg.signature_hex.is_some() {
         cfg.verify().context("config signature invalid — refusing to start")?;
     }
+    let mut cfg_mtime = file_mtime(&paths.config);
     let psk = PreSharedKey::new(cfg.swarm_key()?);
     let blob_store = storage::BlobStore::new(&paths.blobs_dir)?;
+
+    // In-memory dataset manifests (see dataset.rs), one per dataset this
+    // node's cluster config knows about, loaded from whatever's already on
+    // disk locally (nothing, for a dataset this node has never seen a
+    // publish or sync for). `manifest_mtimes` backs the same out-of-band
+    // reload-on-change mechanism `cfg_mtime` gives cluster.toml, below.
+    let mut manifests: HashMap<String, DatasetManifest> = HashMap::new();
+    let mut manifest_mtimes: HashMap<String, Option<std::time::SystemTime>> = HashMap::new();
+    for d in &cfg.datasets {
+        let manifest_path = paths.dataset_manifest_path(&d.name);
+        manifest_mtimes.insert(d.name.clone(), file_mtime(&manifest_path));
+        if let Ok(m) = DatasetManifest::load(&manifest_path) {
+            manifests.insert(d.name.clone(), m);
+        }
+    }
 
     tracing::info!(%local_peer_id, "starting node");
 
@@ -229,13 +457,18 @@ async fn cmd_run(args: &[String]) -> Result<()> {
             [(CONFIG_SYNC_PROTOCOL, ProtocolSupport::Full)],
             request_response::Config::default(),
         ),
+        dataset_sync: request_response::cbor::Behaviour::new(
+            [(DATASET_SYNC_PROTOCOL, ProtocolSupport::Full)],
+            request_response::Config::default(),
+        ),
     };
 
     let mut swarm = Swarm::new(
         transport,
         behaviour,
         local_peer_id,
-        libp2p::swarm::Config::with_tokio_executor(),
+        libp2p::swarm::Config::with_tokio_executor()
+            .with_idle_connection_timeout(Duration::from_secs(60)),
     );
 
     swarm.listen_on(listen_addr.parse::<Multiaddr>().context("bad --listen address")?)?;
@@ -275,11 +508,18 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     let mut pending_gets: HashMap<OutboundRequestId, PendingGet> = HashMap::new();
 
     let mut sync_tick = tokio::time::interval(Duration::from_secs(30));
+    // add-peer writes cluster.toml straight to disk and never talks to a
+    // running node — so without this, `add-peer`'d against a node's own
+    // data-dir while it's already `run`ning is silently stranded on disk
+    // until the process is restarted (it has no peer of its own to sync a
+    // newer version *from*). Poll for out-of-band edits and adopt them the
+    // same way a peer-synced config would be adopted.
+    let mut cfg_reload_tick = tokio::time::interval(Duration::from_secs(5));
 
     loop {
         tokio::select! {
             event = swarm.select_next_some() => {
-                handle_event(&mut swarm, event, &mut cfg, &paths, &blob_store, &mut pending_gets)?;
+                handle_event(&mut swarm, event, &mut cfg, &paths, &blob_store, &mut pending_gets, &mut manifests)?;
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -289,14 +529,115 @@ async fn cmd_run(args: &[String]) -> Result<()> {
             }
             _ = sync_tick.tick() => {
                 let connected: Vec<PeerId> = swarm.connected_peers().cloned().collect();
-                for peer in connected {
+                for peer in &connected {
                     swarm.behaviour_mut().config_sync.send_request(
-                        &peer,
+                        peer,
                         ConfigSyncRequest { our_version: cfg.version },
                     );
                 }
+                for d in &cfg.datasets {
+                    let our_version = manifests.get(&d.name).map(|m| m.version).unwrap_or(0);
+                    for peer in &connected {
+                        swarm.behaviour_mut().dataset_sync.send_request(
+                            peer,
+                            DatasetSyncRequest { dataset_name: d.name.clone(), our_version },
+                        );
+                    }
+                }
+            }
+            _ = cfg_reload_tick.tick() => {
+                let current_mtime = file_mtime(&paths.config);
+                if current_mtime != cfg_mtime {
+                    cfg_mtime = current_mtime;
+                    reload_config_from_disk(&mut swarm, &mut cfg, &paths);
+                }
+                // Same rationale as the cluster.toml reload above, but for
+                // datasets: `dataset-publish` run against this node's own
+                // data-dir while it's already running has no other way to
+                // reach the running process (see reload_dataset_manifest_from_disk).
+                for d in cfg.datasets.clone() {
+                    let manifest_path = paths.dataset_manifest_path(&d.name);
+                    let current = file_mtime(&manifest_path);
+                    let prev = manifest_mtimes.get(&d.name).copied().unwrap_or(None);
+                    if current != prev {
+                        manifest_mtimes.insert(d.name.clone(), current);
+                        reload_dataset_manifest_from_disk(
+                            &d.name,
+                            &d.writer_verify_key_hex,
+                            &manifest_path,
+                            &mut manifests,
+                        );
+                    }
+                }
             }
         }
+    }
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Re-read cluster.toml and adopt it if it verifies and is newer than what
+/// we're currently running — the same acceptance rule config-sync uses for
+/// configs learned from a peer (see `ClusterConfig::merge_incoming`), just
+/// sourced from disk instead of the network. Covers `add-peer` run directly
+/// against a live node's own data-dir.
+fn reload_config_from_disk(swarm: &mut Swarm<RymBehaviour>, cfg: &mut ClusterConfig, paths: &Paths) {
+    let loaded = match ClusterConfig::load(&paths.config) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            tracing::warn!(error = %e, "cluster.toml changed on disk but failed to (re)load — ignoring");
+            return;
+        }
+    };
+    match cfg.merge_incoming(loaded) {
+        Ok(true) => {
+            tracing::info!(new_version = cfg.version, "adopted cluster config change from disk");
+            let local_peer_id = swarm.local_peer_id().to_string();
+            let known: Vec<PeerEntry> = cfg.peers.clone();
+            for p in known {
+                if p.peer_id == local_peer_id {
+                    continue;
+                }
+                if let Ok(addr) = p.addr.parse::<Multiaddr>() {
+                    let _ = swarm.dial(addr);
+                }
+            }
+        }
+        Ok(false) => { /* same version we already have (e.g. our own prior save) — nothing to do */ }
+        Err(e) => tracing::warn!(error = %e, "cluster.toml changed on disk but didn't verify — ignoring"),
+    }
+}
+
+/// Re-read one dataset's manifest.toml and adopt it if it verifies against
+/// the writer key registered for it and is newer than what we have —
+/// same idea as `reload_config_from_disk`, scoped to a dataset. Covers
+/// `dataset-publish` run directly against a live node's own data-dir,
+/// which otherwise has no way to reach the running process (it isn't a
+/// peer of itself, so it never receives its own edit via dataset-sync).
+fn reload_dataset_manifest_from_disk(
+    name: &str,
+    writer_verify_key_hex: &str,
+    manifest_path: &std::path::Path,
+    manifests: &mut HashMap<String, DatasetManifest>,
+) {
+    let loaded = match DatasetManifest::load(manifest_path) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            tracing::warn!(dataset = %name, error = %e, "dataset manifest changed on disk but failed to (re)load — ignoring");
+            return;
+        }
+    };
+    let entry = manifests
+        .entry(name.to_string())
+        .or_insert_with(|| DatasetManifest::new(name.to_string()));
+    match entry.merge_incoming(loaded, writer_verify_key_hex) {
+        Ok(true) => {
+            tracing::info!(dataset = %name, new_version = entry.version, "picked up dataset manifest change from disk");
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(dataset = %name, error = %e, "dataset manifest on disk didn't verify — ignoring"),
     }
 }
 
@@ -396,6 +737,7 @@ fn handle_event(
     paths: &Paths,
     blob_store: &storage::BlobStore,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
+    manifests: &mut HashMap<String, DatasetManifest>,
 ) -> Result<()> {
     match event {
         SwarmEvent::NewListenAddr { address, .. } => {
@@ -410,6 +752,16 @@ fn handle_event(
                 .behaviour_mut()
                 .config_sync
                 .send_request(&peer_id, ConfigSyncRequest { our_version: cfg.version });
+            // Same for every known dataset — a node that's never seen a
+            // dataset's manifest starts from version 0, so it'll accept
+            // whatever the peer has.
+            for d in &cfg.datasets {
+                let our_version = manifests.get(&d.name).map(|m| m.version).unwrap_or(0);
+                swarm.behaviour_mut().dataset_sync.send_request(
+                    &peer_id,
+                    DatasetSyncRequest { dataset_name: d.name.clone(), our_version },
+                );
+            }
         }
         SwarmEvent::Behaviour(RymBehaviourEvent::ConfigSync(request_response::Event::Message {
             peer,
@@ -434,9 +786,14 @@ fn handle_event(
                             if let Err(e) = cfg.save(&paths.config) {
                                 tracing::error!(error = %e, "failed to persist synced config");
                             }
-                            // Dial any peers we just learned about.
+                            // Dial any peers we just learned about (skipping
+                            // our own entry, if the config has one).
+                            let local_peer_id = swarm.local_peer_id().to_string();
                             let known: Vec<PeerEntry> = cfg.peers.clone();
                             for p in known {
+                                if p.peer_id == local_peer_id {
+                                    continue;
+                                }
                                 if let Ok(addr) = p.addr.parse::<Multiaddr>() {
                                     let _ = swarm.dial(addr);
                                 }
@@ -444,6 +801,56 @@ fn handle_event(
                         }
                         Ok(false) => {}
                         Err(e) => tracing::warn!(from = %peer, error = %e, "rejected config from peer"),
+                    }
+                }
+            }
+        },
+        SwarmEvent::Behaviour(RymBehaviourEvent::DatasetSync(request_response::Event::Message {
+            peer,
+            message,
+        })) => match message {
+            request_response::Message::Request { request, channel, .. } => {
+                let our_version = manifests.get(&request.dataset_name).map(|m| m.version).unwrap_or(0);
+                let newer = if our_version > request.our_version {
+                    manifests.get(&request.dataset_name).cloned()
+                } else {
+                    None
+                };
+                let _ = swarm
+                    .behaviour_mut()
+                    .dataset_sync
+                    .send_response(channel, DatasetSyncResponse { newer_manifest: newer });
+            }
+            request_response::Message::Response { response, .. } => {
+                if let Some(incoming) = response.newer_manifest {
+                    let name = incoming.dataset_name.clone();
+                    match cfg.dataset_writer_key(&name).map(str::to_string) {
+                        Some(writer_verify_key_hex) => {
+                            let entry = manifests
+                                .entry(name.clone())
+                                .or_insert_with(|| DatasetManifest::new(name.clone()));
+                            match entry.merge_incoming(incoming, &writer_verify_key_hex) {
+                                Ok(true) => {
+                                    tracing::info!(from = %peer, dataset = %name, new_version = entry.version, "adopted newer dataset manifest");
+                                    if let Err(e) = entry.save(&paths.dataset_manifest_path(&name)) {
+                                        tracing::error!(error = %e, dataset = %name, "failed to persist synced dataset manifest");
+                                    }
+                                    // Materializing entries to local disk
+                                    // (fetching any blobs we don't have yet
+                                    // and writing them under a replica
+                                    // path) is phase 3 — for now, adopting
+                                    // and persisting the manifest is the
+                                    // whole job; the blobs it references
+                                    // are already fetchable on demand via
+                                    // the existing blob protocol.
+                                }
+                                Ok(false) => {}
+                                Err(e) => tracing::warn!(from = %peer, dataset = %name, error = %e, "rejected dataset manifest from peer"),
+                            }
+                        }
+                        None => {
+                            tracing::warn!(from = %peer, dataset = %name, "received manifest for a dataset not in our cluster config — ignoring");
+                        }
                     }
                 }
             }
