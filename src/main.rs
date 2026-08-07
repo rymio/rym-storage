@@ -349,8 +349,21 @@ fn cmd_dataset_publish(args: &[String]) -> Result<()> {
         ));
     }
     let object_key = cfg.object_key()?;
-    let writer_key = identity::load_or_generate_signing_key(&paths.dataset_writer_key_path(&name))
-        .context("dataset-publish requires this dataset's writer key — run `dataset-init` first")?;
+    let writer_key_path = paths.dataset_writer_key_path(&name);
+    // load_or_generate_signing_key happily *mints a new key* if the file's
+    // missing — right for dataset-init (that's the point), wrong here: a
+    // publish against a dataset whose writer key was never generated on
+    // this data-dir must fail loudly, not silently sign with a fresh key
+    // nobody registered (which would publish successfully but never verify
+    // anywhere, on this node or any peer — a no-op dressed as success).
+    if !writer_key_path.exists() {
+        return Err(anyhow!(
+            "no writer key for dataset '{name}' at {} — run `dataset-init --data-dir {data_dir} \
+             --name {name}` first",
+            writer_key_path.display()
+        ));
+    }
+    let writer_key = identity::load_or_generate_signing_key(&writer_key_path)?;
 
     let file_specs = arg_values(args, "--file");
     if file_specs.is_empty() {
@@ -429,8 +442,20 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     for d in &cfg.datasets {
         let manifest_path = paths.dataset_manifest_path(&d.name);
         manifest_mtimes.insert(d.name.clone(), file_mtime(&manifest_path));
-        if let Ok(m) = DatasetManifest::load(&manifest_path) {
-            manifests.insert(d.name.clone(), m);
+        // Route through merge_incoming (starting from a fresh version-0
+        // manifest) rather than trusting the file on disk outright — a
+        // corrupted, hand-edited, or pre-signing-enforcement leftover
+        // manifest.toml must not be adopted as-is just because it's the
+        // one sitting in the data-dir at startup; it has to verify against
+        // this dataset's registered writer key like every other manifest
+        // this node ever adopts.
+        if let Ok(loaded) = DatasetManifest::load(&manifest_path) {
+            let entry = manifests
+                .entry(d.name.clone())
+                .or_insert_with(|| DatasetManifest::new(d.name.clone()));
+            if let Err(e) = entry.merge_incoming(loaded, &d.writer_verify_key_hex) {
+                tracing::warn!(dataset = %d.name, error = %e, "local dataset manifest failed verification at startup — ignoring, starting from version 0");
+            }
         }
     }
 
