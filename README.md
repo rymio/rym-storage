@@ -3,20 +3,26 @@
 Self-controlled encrypted object storage, distributed over a private libp2p
 swarm. Built as a deliberate alternative to IPFS (public DHT, no
 encryption-by-default, pinning is your problem) and MinIO (an S3-compatible
-
+object store you still have to run, secure, and replicate yourself — this
+bakes private-network membership and encryption-at-rest in from the start,
+at the cost of being a much smaller, single-purpose piece of software).
 
 Builds and runs; no automated test suite yet, but manually exercised end
 to end, repeatedly, on localhost:
 
 - **Single node**: `init` → `run` → HTTP `PUT`/`GET`/`HEAD` round-trip,
   auth rejection, malformed/oversized-hash rejection, path-traversal
-  attempts.
+  attempts, an object well over the old 2MiB/64MiB HTTP caps (both since
+  removed — see "Object chunking & streaming").
 - **Multi-node** (2 and 3 nodes): `init` → `join` → `add-peer` → `run`,
   config-sync propagation, bidirectional cross-node `GET` over the blob
-  protocol, a node independently restarting and re-establishing the
-  cluster on its own, and a third node added after the fact picking up
-  the full peer list — including peers it was never directly told about
-  — purely by cascading through config-sync.
+  protocol — including a 50MB object split into 13 chunks, fetched
+  cross-node, verified byte-for-byte, then served again from the fetching
+  node's own disk cache after the original node was killed — a node
+  independently restarting and re-establishing the cluster on its own, and
+  a third node added after the fact picking up the full peer list —
+  including peers it was never directly told about — purely by cascading
+  through config-sync.
 - **Dataset replication (phase 1 — see "Dataset replication" below)**:
   `dataset-init` → `add-dataset` → `dataset-publish` → gossip adoption on
   a second node, a version bump propagating without restarting either
@@ -29,13 +35,18 @@ defaulting `idle_connection_timeout` to zero (every peer connection was
 being torn down within milliseconds of forming and never retried, so
 cross-node `GET` and config-sync were silently no-ops), the peer-list
 isolation issue described under "Bootstrap UX" below, world-readable key
-material, non-atomic config writes, and a running node having no way to
-notice `add-peer`/`dataset-publish` run against its own data-dir.
+material, non-atomic config writes, a running node having no way to
+notice `add-peer`/`dataset-publish` run against its own data-dir, a
+10MiB-per-blob hard limit in the vendored libp2p request-response codec
+that made cross-node sync of anything backup-sized outright impossible
+(fixed by chunking — see "Object chunking & streaming"), and every stage
+of PUT/GET holding a full copy of the object in memory (fixed by
+streaming both directions — same section).
 
 Not yet exercised: a real multi-machine deployment (only localhost so
 far), admin-key rotation, and object deletion/GC (not implemented — see
 Known limitations). Dataset replication phase 1 has no filesystem watcher
-and no materializer yet — see "Dataset replication."
+and no proactive materializer yet — see "Dataset replication."
 
 ## Design goals (why it looks like this)
 
@@ -43,10 +54,17 @@ and no materializer yet — see "Dataset replication."
    versioned config file, not a DHT. A node that doesn't know your swarm
    key can't complete the transport handshake with you at all, regardless
    of whether it can reach you on the network.
-2. **Encryption is not optional.** There's no code path that writes
-   plaintext to disk or sends it over the wire. The HTTP API only accepts
-   plaintext at the boundary (from the trusted caller, e.g. sigs.au) and
-   immediately encrypts before anything else happens.
+2. **Encryption is not optional.** Nothing this node sends over the wire
+   (blob content, config, manifests) is ever unencrypted. The HTTP API only
+   accepts plaintext at the boundary (from the trusted caller, e.g.
+   sigs.au) — one caveat: a streamed PUT spools that plaintext to a temp
+   file under `--data-dir/tmp-uploads` while the body is still arriving,
+   before it's read back and encrypted (see "Object chunking & streaming").
+   That file is owner-only (`0600`) and deleted the moment the request
+   finishes, same handling as every other sensitive file under
+   `--data-dir` — but it does mean disk encryption / physical security of
+   the data-dir matters for data briefly in flight, not only for what's
+   permanently stored.
 3. **Two keys, two jobs, never confused.** The *swarm key* controls who
    can join the network at all (transport-level, via `libp2p-pnet`). The
    *object key* controls who can read stored content (application-level,
@@ -102,8 +120,23 @@ needs to reason about concurrent mutation of cluster state.
 | `identity.rs` | Persistent node keypair (libp2p identity), admin signing key, and per-dataset writer keys, generated on first use |
 | `fsutil.rs` | Atomic, owner-only-permission file writes — used for every file under a data-dir that carries key material or signed state |
 | `protocol.rs` | Wire message types for the three request-response protocols |
-| `storage.rs` | `BlobStore` (content-addressed local disk storage) + encrypt/decrypt helpers |
-| `api.rs` | HTTP API: routes, auth, translating HTTP calls into `ApiCommand`s |
+| `storage.rs` | `BlobStore` (content-addressed local disk storage), encrypt/decrypt helpers, and the chunking envelope (see "Object chunking & streaming") |
+| `api.rs` | HTTP API: routes, auth, streaming PUT/GET, translating HTTP calls into `ApiCommand`s |
+
+## Network ports
+
+Two listeners per node, both configurable on `run`:
+
+| Port | Flag | Default | Direction | Protected by |
+|---|---|---|---|---|
+| libp2p swarm | `--listen` | `/ip4/0.0.0.0/tcp/4001` | Inbound, from other cluster members (and outbound to them — every node dials every peer in its config) | The swarm-key `pnet` handshake — a TCP connection from anyone without the swarm key completes the TCP handshake but never gets past the private-network handshake, so the port can be internet-facing without exposing anything to non-members. Noise then encrypts the session on top of that. |
+| HTTP API | `--api-listen` | `127.0.0.1:8787` | Inbound, from whatever app calls this node (e.g. sigs.au) | A single static bearer token only (see "HTTP API reference") — no mTLS, no per-client identity. The loopback-only default is deliberate; if you need it reachable from another host, put it behind something that adds real transport security (a reverse proxy with TLS, a private network / VPN, an SSH tunnel) rather than exposing `--api-listen` directly. |
+
+Each node needs its libp2p port reachable by every other node in the
+cluster (see `add-peer`'s `--addr`/`--self-addr` and the 2-node walkthrough
+below) — that's the only cross-host traffic this software generates. The
+HTTP API port is per-node, local to wherever the calling app runs; nothing
+about the cluster requires it to be reachable from other nodes at all.
 
 ## Security model
 
@@ -143,6 +176,14 @@ way to do it — since otherwise the running process has no way to learn
 about a change made straight to its own file on disk (it isn't a peer of
 itself, so it never receives its own edit via config-sync).
 
+`--data-dir/tmp-uploads` holds in-flight PUT bodies (owner-only
+permissions, same as everything else above) while they stream in from an
+HTTP client — see "Object chunking & streaming". Each file is deleted as
+soon as its request finishes, and the whole directory is wiped on every
+`run` startup, since anything still there is from a request that never
+completed (client disconnected mid-upload, or the process was killed) —
+nothing resumes from a leftover temp file, so it's always safe to discard.
+
 **What this does NOT protect against:** a compromised node that's
 legitimately in the cluster can read every object (it has the object
 key) and can see the full peer list. This is a trusted-cluster model, not
@@ -172,6 +213,60 @@ talks to B (or B talks to A), B pulls A's config, verifies it, adopts it,
 and starts dialing whatever peers it just learned about. This cascades
 through the whole connected graph within a couple of sync intervals.
 
+## Object chunking & streaming
+
+Objects PUT through this node can be any size — there's no cap in this
+codebase, and axum's own default (2MiB) is explicitly disabled. That's
+meant to cover the actual target workload: multi-gigabyte backup files,
+not just small records.
+
+Getting there took two changes:
+
+**Chunking.** The vendored `libp2p-request-response` cbor codec this
+project uses hard-caps a single request/response message at 10MiB
+(`RESPONSE_SIZE_MAXIMUM`), and that constant isn't configurable through
+the `request_response::cbor::Behaviour` type this code uses. Any object
+sent whole over the blob protocol — the mechanism behind cross-node `GET`
+and, eventually, dataset materialization — would silently and permanently
+fail above that size. So every stored object is represented as one small
+**root blob**: either `Inline` (the object itself, if it's ≤ 4MiB) or
+`Chunked` (an ordered list of chunk hashes, each chunk stored as its own
+ordinary blob, also ≤ 4MiB). The hash callers use everywhere — the PUT
+response, a dataset manifest entry — is always the root's hash; small
+objects still resolve in a single round trip (fetch the root, see
+`Inline`, done), and the chunking is invisible to callers either way. See
+`storage::{Envelope, CHUNK_SIZE, seal_and_store}`.
+
+A useful side effect: a GET that needs to fetch chunks from a peer caches
+each one to local disk *as it arrives*, rather than only holding it in
+memory. That means a second fetch of the same object never needs the
+network again — but it also means storage usage grows on every node that
+ever fetches a large object cross-node, not only the node it was
+originally published to. Combined with there being no GC yet (see "Known
+limitations"), a cluster where every node ends up pulling the same
+multi-GB backups will accumulate that many copies over time.
+
+**Streaming.** Buffering a whole multi-gigabyte object in memory —
+axum's body buffer, a plaintext `Vec`, a ciphertext `Vec`, all alive at
+once, on every concurrent request — doesn't scale even once the size cap
+is gone. So neither PUT nor GET does that:
+
+- **PUT** streams the incoming HTTP body straight to a temp file on disk
+  as it arrives (see "On-disk persistence"), then reads *that* file back
+  in `CHUNK_SIZE` pieces to encrypt+store — never more than one chunk in
+  memory regardless of the object's total size. `dataset-publish` seals
+  straight from the source file path the same way, no in-memory read at
+  all.
+- **GET** streams the HTTP response the same way in reverse: one chunk is
+  read, decrypted, and handed to the client at a time, through a small
+  bounded channel that provides real backpressure — the read side can't
+  race ahead of what the client is actually consuming. `Content-Length` is
+  set correctly up front, since the total size is known from the root
+  blob before streaming starts.
+
+Net effect, measured, not just claimed: fetching and re-serving a 50MB
+cross-node object left the receiving node's RSS at ~14MB.
+
 ## Dataset replication
 
 **Phase 1 of a larger design — see the module docs at the top of
@@ -196,17 +291,21 @@ originally written.
   ~5s, no restart needed, same as `add-peer` is (see "On-disk persistence"
   above).
 - **What phase 1 does NOT do yet**: no filesystem watcher (`dataset-publish`
-  is manual/scripted for now), and no materializer — a node that adopts a
-  newer manifest verifies and persists it, but doesn't fetch the blobs it
-  references or write them to a local file path. The blobs are already
-  fetchable cross-node via the existing blob protocol/`GET` endpoint (same
-  peer-fallback logic as any other object) — adopting nodes just don't do
-  that fetch-and-write automatically yet. Next up: a poll-and-debounce
-  watcher (deliberately not the `notify` crate — see module docs for why)
-  producing SQLite-consistent snapshots via `VACUUM INTO`, then the
-  fetch-missing-blobs-and-write-to-disk materializer, then retention/GC
-  (the blob store has no delete yet, so every published version's blob
-  accumulates forever until that lands).
+  is manual/scripted for now), and no *proactive* materializer — a node
+  that adopts a newer manifest verifies and persists the manifest itself,
+  but doesn't automatically fetch the blobs it references or write them
+  out to a local file path just because it adopted the manifest. The blobs
+  are fetchable cross-node via the existing blob protocol/`GET` endpoint
+  (same peer-fallback and chunking logic as any other object — see "Object
+  chunking & streaming" — and now cached to local disk the first time
+  they're fetched), but that only happens on demand, in response to an
+  actual `GET`; adopting a manifest alone doesn't trigger it. Next up: a
+  poll-and-debounce watcher (deliberately not the `notify` crate — see
+  module docs for why) producing SQLite-consistent snapshots via
+  `VACUUM INTO`, then a materializer that proactively fetches-and-writes on
+  manifest adoption rather than waiting for a GET, then retention/GC (the
+  blob store has no delete yet, so every published version's blobs
+  accumulate forever until that lands).
 
 ## CLI reference
 
@@ -296,23 +395,26 @@ either node can dial the other after any restart, in any order.
 All `/v1/*` routes require `Authorization: Bearer <token>`.
 
 ### `POST /v1/objects`
-Body: raw bytes (any content, up to 64MiB). Encrypts and stores locally.
+Body: raw bytes, any content, **no size limit** — streamed to disk as it
+arrives, chunked and encrypted from there (see "Object chunking &
+streaming"), not buffered in memory.
 
 ```
-→ 201 {"hash": "<64 hex chars, blake3 of ciphertext>"}
+→ 201 {"hash": "<64 hex chars, blake3 of the root blob's ciphertext>"}
 → 400 empty body
 → 401 missing/bad token
-→ 413 body over 64MiB
 ```
 
 ### `GET /v1/objects/:hash`
 `:hash` is the 64-hex-char value returned from PUT. Checks local disk
 first; if absent, asks connected peers one at a time (with per-request
 timeout and automatic fallback to the next peer — see `dispatch_next_candidate`
-in main.rs) before giving up.
+in main.rs) before giving up, caching each fetched chunk to local disk
+along the way. The response streams as it's read — memory use stays on
+the order of one chunk regardless of the object's size.
 
 ```
-→ 200 <raw decrypted bytes>, Content-Type: application/octet-stream
+→ 200 <raw decrypted bytes>, Content-Type: application/octet-stream, Content-Length: <exact size>
 → 400 malformed hash
 → 401 missing/bad token
 → 404 not found locally or on any connected peer
@@ -352,7 +454,12 @@ Roughly in priority order if you're picking this back up:
    config), it won't be found. Could extend to dial-then-try for peers
    in `cfg.peers` that aren't yet connected.
 4. **No object deletion/GC.** Blobs accumulate forever. Fine for now,
-   won't be eventually.
+   won't be eventually — and chunking (see "Object chunking & streaming")
+   makes this a bit more pressing than it used to be: a large object is
+   now several blobs (root + chunks) instead of one, and every node that
+   ever cross-node `GET`s that object caches a full copy of all of them
+   locally, so the same backup can end up stored many times over across
+   the cluster with nothing yet cleaning any of it up.
 5. **No automated test suite.** Everything under "Status" above has been
    verified by hand, repeatedly, but there's no `cargo test` codifying
    any of it yet — regressions would currently only surface by re-running

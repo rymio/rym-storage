@@ -6,7 +6,7 @@ mod identity;
 mod protocol;
 mod storage;
 
-use crate::api::{ApiCommand, ApiState};
+use crate::api::{ApiCommand, ApiState, GetObjectHandle};
 use anyhow::{anyhow, Context, Result};
 use config::{ClusterConfig, DatasetDescriptor, PeerEntry};
 use dataset::DatasetManifest;
@@ -47,6 +47,11 @@ struct Paths {
     admin_key: PathBuf,
     config: PathBuf,
     blobs_dir: PathBuf,
+    /// Where the HTTP API spools an incoming PUT body while it streams in,
+    /// before the node loop reads it back to encrypt+store (see api.rs).
+    /// Same filesystem as `blobs_dir` so nothing needs a cross-filesystem
+    /// copy.
+    tmp_uploads_dir: PathBuf,
 }
 
 impl Paths {
@@ -57,6 +62,7 @@ impl Paths {
             admin_key: root.join("admin.key"),
             config: root.join("cluster.toml"),
             blobs_dir: root.join("blobs"),
+            tmp_uploads_dir: root.join("tmp-uploads"),
             root,
         }
     }
@@ -376,18 +382,23 @@ fn cmd_dataset_publish(args: &[String]) -> Result<()> {
         let (local_path, rel_path) = spec
             .split_once(':')
             .ok_or_else(|| anyhow!("--file must be LOCAL_PATH:REL_PATH, got '{spec}'"))?;
-        let bytes = std::fs::read(local_path).with_context(|| format!("reading {local_path}"))?;
-        let mtime_unix = std::fs::metadata(local_path)
-            .and_then(|m| m.modified())
+        let metadata = std::fs::metadata(local_path).with_context(|| format!("reading metadata for {local_path}"))?;
+        let size = metadata.len();
+        let mtime_unix = metadata
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let hash = storage::seal_and_store(&blob_store, &object_key, &bytes)?;
+        // Reads and encrypts local_path in CHUNK_SIZE pieces rather than
+        // loading it into memory whole first — a multi-gigabyte backup file
+        // shouldn't need multiple gigabytes of free RAM just to publish.
+        let hash = storage::seal_and_store(&blob_store, &object_key, std::path::Path::new(local_path), size)
+            .with_context(|| format!("sealing {local_path}"))?;
         entries.push(dataset::ManifestEntry {
             path: rel_path.to_string(),
             hash,
-            size: bytes.len() as u64,
+            size,
             mtime_unix,
         });
     }
@@ -430,7 +441,10 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     }
     let mut cfg_mtime = file_mtime(&paths.config);
     let psk = PreSharedKey::new(cfg.swarm_key()?);
-    let blob_store = storage::BlobStore::new(&paths.blobs_dir)?;
+    // Arc'd so PutObject/GetObject can hand a clone into a spawn_blocking
+    // task instead of doing multi-gigabyte disk I/O inline on this loop —
+    // see handle_api_command.
+    let blob_store = std::sync::Arc::new(storage::BlobStore::new(&paths.blobs_dir)?);
 
     // In-memory dataset manifests (see dataset.rs), one per dataset this
     // node's cluster config knows about, loaded from whatever's already on
@@ -513,10 +527,23 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         }
     }
 
+    // Fresh on every start: any file left here is from a PUT that never
+    // finished (client disconnected mid-upload, or the process was killed
+    // before the node loop replied) — nothing resumes from it, so it's
+    // always safe to discard at startup rather than leaking disk forever.
+    if paths.tmp_uploads_dir.exists() {
+        std::fs::remove_dir_all(&paths.tmp_uploads_dir)?;
+    }
+    std::fs::create_dir_all(&paths.tmp_uploads_dir)?;
+
     // HTTP API runs as its own task; it only ever talks to this loop
     // through `cmd_rx`, never touching the Swarm directly.
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<ApiCommand>(256);
-    let api_state = ApiState { cmd_tx, token: std::sync::Arc::new(api_token) };
+    let api_state = ApiState {
+        cmd_tx,
+        token: std::sync::Arc::new(api_token),
+        tmp_dir: paths.tmp_uploads_dir.clone(),
+    };
     let api_addr: std::net::SocketAddr = api_listen.parse().context("bad --api-listen address")?;
     tokio::spawn(async move {
         if let Err(e) = api::serve(api_addr, api_state).await {
@@ -666,53 +693,57 @@ fn reload_dataset_manifest_from_disk(
     }
 }
 
-/// State for a GetObject HTTP request that had to go over the network.
-/// `candidates` holds peers not yet tried; on OutboundFailure (timeout, no
-/// connection, unsupported protocol) we pop the next one and retry, so a
-/// single unresponsive peer doesn't strand the request — it falls through
-/// to the next candidate, then finally to `Ok(None)` once the list is
-/// empty.
+/// Which blob `pending.hash` currently refers to, and what to do once it
+/// arrives.
+enum FetchStage {
+    /// `pending.hash` is the object's root blob. On arrival, cache it,
+    /// decrypt it, and decode the envelope (see storage.rs) — `Inline`
+    /// resolves the request immediately, `Chunked` transitions to `Chunks`
+    /// and starts fetching whatever chunks aren't already local.
+    Root,
+    /// `pending.hash` is one chunk of a `Chunked` object. `remaining` holds
+    /// the chunk hashes not yet confirmed present in local storage, in
+    /// order, starting with the one currently being requested (if any is
+    /// in flight). Each chunk received from a peer is cached to disk
+    /// immediately (see handle_event's Blobs response arm) rather than
+    /// accumulated in memory — once every hash in `remaining` is confirmed
+    /// local, the object is fully resolvable from disk and the request
+    /// completes with a `GetObjectHandle`, not an in-memory buffer.
+    Chunks { remaining: std::collections::VecDeque<[u8; 32]> },
+}
+
+/// State for a GetObject HTTP request that had to go over the network —
+/// either because the root blob itself isn't local, or because it is but
+/// names one or more chunks (see storage::Envelope) that aren't. `candidates`
+/// holds peers not yet tried *for the blob `hash` currently names*; on
+/// OutboundFailure (timeout, no connection, unsupported protocol) or an
+/// explicit "I don't have it" response, we pop the next one and retry, so a
+/// single unresponsive peer doesn't strand the request. `peer_pool` is the
+/// full connected-peer snapshot taken when the request started, used to
+/// refill `candidates` each time `hash` moves on to a new chunk — a
+/// different chunk of the same object may live on a different peer. `size`
+/// is the object's total plaintext size, known once the root has been seen
+/// (0 until then) — carried along so the eventual `GetObjectHandle` can
+/// tell the HTTP layer a Content-Length without it needing to re-derive it.
 struct PendingGet {
-    reply: oneshot::Sender<Result<Option<Vec<u8>>>>,
+    reply: oneshot::Sender<Result<Option<GetObjectHandle>>>,
     object_key: [u8; 32],
     hash: [u8; 32],
+    size: u64,
+    stage: FetchStage,
     candidates: std::collections::VecDeque<PeerId>,
+    peer_pool: Vec<PeerId>,
 }
 
 fn handle_api_command(
     swarm: &mut Swarm<RymBehaviour>,
     cmd: ApiCommand,
     cfg: &ClusterConfig,
-    blob_store: &storage::BlobStore,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) -> Result<()> {
     match cmd {
-        ApiCommand::PutObject { plaintext, reply } => {
-            let result = cfg
-                .object_key()
-                .and_then(|key| storage::seal_and_store(blob_store, &key, &plaintext));
-            let _ = reply.send(result);
-        }
-        ApiCommand::HasObjectLocal { hash, reply } => {
-            let _ = reply.send(blob_store.has(&hash));
-        }
-        ApiCommand::GetObject { hash, reply } => {
-            if blob_store.has(&hash) {
-                let object_key = match cfg.object_key() {
-                    Ok(k) => k,
-                    Err(e) => {
-                        let _ = reply.send(Err(e));
-                        return Ok(());
-                    }
-                };
-                let result = storage::fetch_and_open(blob_store, &object_key, &hash).map(Some);
-                let _ = reply.send(result);
-                return Ok(());
-            }
-            // Not local — try connected peers one at a time until one
-            // answers with data, a real "I don't have it", or we run out
-            // of candidates. No fan-out/racing multiple peers at once by
-            // design — simple and enough for a small trusted cluster.
+        ApiCommand::PutObject { tmp_path, size, reply } => {
             let object_key = match cfg.object_key() {
                 Ok(k) => k,
                 Err(e) => {
@@ -720,13 +751,115 @@ fn handle_api_command(
                     return Ok(());
                 }
             };
-            let candidates: std::collections::VecDeque<PeerId> =
-                swarm.connected_peers().cloned().collect();
-            if candidates.is_empty() {
+            // Reading tmp_path, encrypting, and writing it out chunk by
+            // chunk can be seconds of work for a multi-gigabyte object —
+            // offload it so it doesn't stall this loop (which also owns the
+            // Swarm and every other in-flight API command) for the
+            // duration. storage::seal_and_store itself reads tmp_path in
+            // CHUNK_SIZE pieces rather than loading it into memory whole.
+            let blob_store = blob_store.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    storage::seal_and_store(&blob_store, &object_key, &tmp_path, size)
+                })
+                .await
+                .unwrap_or_else(|e| Err(anyhow!("blocking put task panicked: {e}")));
+                let _ = reply.send(result);
+            });
+        }
+        ApiCommand::HasObjectLocal { hash, reply } => {
+            let _ = reply.send(blob_store.has(&hash));
+        }
+        ApiCommand::GetObject { hash, reply } => {
+            let object_key = match cfg.object_key() {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return Ok(());
+                }
+            };
+
+            // The root blob is always small — bounded to CHUNK_SIZE if the
+            // object is `Inline`, or a few dozen bytes per chunk if it's
+            // `Chunked` (a chunk-hash list, not the payload) — so reading
+            // and decrypting it here, inline on this loop, is cheap and
+            // bounded regardless of how big the object it names actually
+            // is. See storage::CHUNK_SIZE.
+            let envelope = match storage::read_root_envelope(blob_store, &object_key, &hash) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                    return Ok(());
+                }
+            };
+
+            if let Some(envelope) = envelope {
+                match envelope {
+                    storage::Envelope::Inline(data) => {
+                        // Already fully in hand from the cheap, bounded
+                        // read above — the actual bytes get re-read (still
+                        // cheap, still bounded) when the HTTP layer streams
+                        // the response; this reply just confirms it's local.
+                        let handle = GetObjectHandle {
+                            object_key,
+                            blob_store: blob_store.clone(),
+                            size: data.len() as u64,
+                        };
+                        let _ = reply.send(Ok(Some(handle)));
+                        return Ok(());
+                    }
+                    storage::Envelope::Chunked { total_size, chunk_hashes } => {
+                        let all_local = chunk_hashes.iter().all(|h| blob_store.has(h));
+                        if all_local {
+                            let handle = GetObjectHandle {
+                                object_key,
+                                blob_store: blob_store.clone(),
+                                size: total_size,
+                            };
+                            let _ = reply.send(Ok(Some(handle)));
+                            return Ok(());
+                        }
+                        // At least one chunk isn't local — fetch the
+                        // missing ones from connected peers, chunk by
+                        // chunk, one candidate peer at a time per chunk
+                        // (same no-fan-out philosophy as everything else
+                        // in this GET path), caching each to disk as it
+                        // arrives instead of buffering it in memory.
+                        let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
+                        let pending = PendingGet {
+                            reply,
+                            object_key,
+                            hash,
+                            size: total_size,
+                            stage: FetchStage::Chunks { remaining: chunk_hashes.into() },
+                            candidates: std::collections::VecDeque::new(),
+                            peer_pool,
+                        };
+                        drive_pending_get(swarm, blob_store, pending, pending_gets);
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Root itself isn't local — try connected peers one at a time
+            // until one answers with data, a real "I don't have it", or we
+            // run out of candidates. No fan-out/racing multiple peers at
+            // once by design — simple and enough for a small trusted
+            // cluster.
+            let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
+            if peer_pool.is_empty() {
                 let _ = reply.send(Ok(None));
                 return Ok(());
             }
-            let pending = PendingGet { reply, object_key, hash, candidates };
+            let pending = PendingGet {
+                reply,
+                object_key,
+                hash,
+                size: 0, // unknown until the root arrives
+                stage: FetchStage::Root,
+                candidates: peer_pool.iter().cloned().collect(),
+                peer_pool,
+            };
             dispatch_next_candidate(swarm, pending, pending_gets);
         }
     }
@@ -755,12 +888,59 @@ fn dispatch_next_candidate(
     }
 }
 
+/// Advance a `FetchStage::Chunks` pending GET: skip past chunks that turn
+/// out to already be cached locally (a cheap stat check — see
+/// `BlobStore::has`), stopping either to dispatch a network request for the
+/// first one that isn't, or to resolve the request once every chunk is
+/// confirmed present. Called both to kick off the chunk-fetching phase
+/// (after a `Root` blob resolves to `Chunked`) and to continue it after
+/// each chunk arrives from a peer and gets cached (see handle_event).
+fn drive_pending_get(
+    swarm: &mut Swarm<RymBehaviour>,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
+    mut pending: PendingGet,
+    pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
+) {
+    loop {
+        let next_hash = match &pending.stage {
+            FetchStage::Chunks { remaining } => match remaining.front() {
+                Some(h) => *h,
+                None => {
+                    let handle = GetObjectHandle {
+                        object_key: pending.object_key,
+                        blob_store: blob_store.clone(),
+                        size: pending.size,
+                    };
+                    let _ = pending.reply.send(Ok(Some(handle)));
+                    return;
+                }
+            },
+            FetchStage::Root => {
+                tracing::warn!("drive_pending_get called on a Root-stage request — ignoring");
+                return;
+            }
+        };
+
+        if blob_store.has(&next_hash) {
+            if let FetchStage::Chunks { remaining } = &mut pending.stage {
+                remaining.pop_front();
+            }
+            continue; // check whether the next chunk is also local
+        }
+
+        pending.hash = next_hash;
+        pending.candidates = pending.peer_pool.iter().cloned().collect();
+        dispatch_next_candidate(swarm, pending, pending_gets);
+        return;
+    }
+}
+
 fn handle_event(
     swarm: &mut Swarm<RymBehaviour>,
     event: SwarmEvent<RymBehaviourEvent>,
     cfg: &mut ClusterConfig,
     paths: &Paths,
-    blob_store: &storage::BlobStore,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
     manifests: &mut HashMap<String, DatasetManifest>,
 ) -> Result<()> {
@@ -881,7 +1061,8 @@ fn handle_event(
             }
         },
         SwarmEvent::Behaviour(RymBehaviourEvent::Blobs(request_response::Event::Message {
-            message, ..
+            peer,
+            message,
         })) => match message {
             request_response::Message::Request { request, channel, .. } => {
                 let data = blob_store.get(&request.hash).unwrap_or(None);
@@ -891,14 +1072,72 @@ fn handle_event(
                     .send_response(channel, BlobResponse { data });
             }
             request_response::Message::Response { request_id, response } => {
-                if let Some(pending) = pending_gets.remove(&request_id) {
+                if let Some(mut pending) = pending_gets.remove(&request_id) {
                     match response.data {
                         Some(ciphertext) => {
-                            let result = storage::decrypt_object(&pending.object_key, &ciphertext).map(Some);
-                            let _ = pending.reply.send(result);
+                            // Cache to disk *before* trusting it — this both
+                            // gives repeat GETs (from this node or, once
+                            // served back out, from other peers) a local
+                            // copy instead of re-fetching over the network
+                            // every time, and doubles as the integrity
+                            // check: put_ciphertext hashes what actually
+                            // arrived, so a peer that responds with content
+                            // that doesn't match the hash we asked for gets
+                            // caught here rather than silently accepted.
+                            let actual_hash = match blob_store.put_ciphertext(&ciphertext) {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    let _ = pending.reply.send(Err(e));
+                                    return Ok(());
+                                }
+                            };
+                            if actual_hash != pending.hash {
+                                tracing::warn!(
+                                    from = %peer,
+                                    expected = %hex::encode(pending.hash),
+                                    got = %hex::encode(actual_hash),
+                                    "peer returned content that doesn't match the requested hash — trying next candidate"
+                                );
+                                dispatch_next_candidate(swarm, pending, pending_gets);
+                                return Ok(());
+                            }
+                            match &pending.stage {
+                                FetchStage::Root => {
+                                    let envelope = match storage::decrypt_object(&pending.object_key, &ciphertext) {
+                                        Ok(v) => v,
+                                        Err(e) => { let _ = pending.reply.send(Err(e)); return Ok(()); }
+                                    };
+                                    match storage::decode_envelope(&envelope) {
+                                        Ok(storage::Envelope::Inline(data)) => {
+                                            let handle = GetObjectHandle {
+                                                object_key: pending.object_key,
+                                                blob_store: blob_store.clone(),
+                                                size: data.len() as u64,
+                                            };
+                                            let _ = pending.reply.send(Ok(Some(handle)));
+                                        }
+                                        Ok(storage::Envelope::Chunked { total_size, chunk_hashes }) => {
+                                            pending.size = total_size;
+                                            pending.stage = FetchStage::Chunks { remaining: chunk_hashes.into() };
+                                            drive_pending_get(swarm, blob_store, pending, pending_gets);
+                                        }
+                                        Err(e) => {
+                                            let _ = pending.reply.send(Err(e));
+                                        }
+                                    }
+                                }
+                                FetchStage::Chunks { .. } => {
+                                    // Already cached above; drive_pending_get
+                                    // will see it's now local and move on to
+                                    // whatever's still missing, or finish.
+                                    drive_pending_get(swarm, blob_store, pending, pending_gets);
+                                }
+                            }
                         }
                         None => {
-                            // This peer doesn't have it — another one might.
+                            // This peer doesn't have the blob `pending.hash`
+                            // currently names (root or chunk) — another one
+                            // might.
                             dispatch_next_candidate(swarm, pending, pending_gets);
                         }
                     }

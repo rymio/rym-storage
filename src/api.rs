@@ -14,33 +14,65 @@
 //! Auth: a single bearer token (see `ApiConfig::token`) checked on every
 //! /v1/* route. This is deliberately simple — swap for per-client tokens
 //! or mTLS in front of this if sigs.au needs multi-tenant isolation later.
+//!
+//! Both PUT and GET stream rather than buffer a whole object in memory:
+//! PUT spools the incoming body straight to a temp file on disk as it
+//! arrives (the node loop then reads *that* file in CHUNK_SIZE pieces to
+//! encrypt+store it — see `storage::seal_and_store`); GET streams the
+//! response by reading+decrypting one chunk at a time from local storage
+//! (see `stream_object`) instead of assembling the whole object into one
+//! buffer first. Either way, peak memory per request stays on the order of
+//! one chunk (a few MiB), not the size of the object — the point, given
+//! this API accepts objects of any size (see README's "Known limitations"
+//! on why: multi-gigabyte backups are an explicit use case).
 
+use crate::storage;
 use axum::{
-    body::Bytes,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
+use futures::StreamExt;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
+
+/// Handed back by a successful `GetObject` once the object is confirmed
+/// fully present in local storage (whether it always was, or a network
+/// fetch just finished caching every chunk there — see `main.rs`'s
+/// `drive_pending_get`). Streaming the actual bytes out to the HTTP
+/// response happens independently after this, in `stream_object` — the
+/// node loop's job is done once it can hand back "yes, it's all on disk."
+pub struct GetObjectHandle {
+    pub object_key: [u8; 32],
+    pub blob_store: Arc<storage::BlobStore>,
+    pub size: u64,
+}
 
 /// Commands the HTTP layer can ask the swarm loop to do. The swarm loop
 /// (in main.rs) owns the only `Swarm` and the only mutable `ClusterConfig`;
 /// this is the sole way in from HTTP-handler tasks.
 pub enum ApiCommand {
-    /// Encrypt+store locally, return the content hash.
+    /// Encrypt+store the plaintext already spooled to `tmp_path` (`size`
+    /// bytes), return the content hash. `tmp_path` is created and cleaned
+    /// up by the HTTP handler (see `put_object`) — the node loop only reads
+    /// it.
     PutObject {
-        plaintext: Vec<u8>,
+        tmp_path: PathBuf,
+        size: u64,
         reply: oneshot::Sender<anyhow::Result<[u8; 32]>>,
     },
-    /// Look up locally; if absent, ask connected peers for it (blob
-    /// request-response) before giving up.
+    /// Resolve locally if possible; if some chunk of the object isn't
+    /// local, fetch it from connected peers (caching each to disk as it
+    /// arrives) before giving up.
     GetObject {
         hash: [u8; 32],
-        reply: oneshot::Sender<anyhow::Result<Option<Vec<u8>>>>,
+        reply: oneshot::Sender<anyhow::Result<Option<GetObjectHandle>>>,
     },
     /// Local-only existence check (no network fan-out) — used by HEAD.
     HasObjectLocal {
@@ -53,6 +85,11 @@ pub enum ApiCommand {
 pub struct ApiState {
     pub cmd_tx: mpsc::Sender<ApiCommand>,
     pub token: Arc<String>,
+    /// Where incoming PUT bodies get spooled while streaming in from the
+    /// client, before the node loop reads them back to encrypt+store. Kept
+    /// on the same filesystem as the blob store so nothing needs a
+    /// cross-filesystem copy.
+    pub tmp_dir: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -82,32 +119,74 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn put_object(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.token) {
+async fn put_object(State(state): State<ApiState>, request: Request) -> impl IntoResponse {
+    if !check_auth(request.headers(), &state.token) {
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
-    if body.is_empty() {
-        return err(StatusCode::BAD_REQUEST, "empty body").into_response();
+
+    let tmp_path = state
+        .tmp_dir
+        .join(format!("put-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+    // Owner-only (0600), like every other file under --data-dir that ever
+    // holds sensitive bytes (see fsutil::write_private_atomic) — this one
+    // briefly holds plaintext before it's read back, encrypted, and stored.
+    let mut open_options = tokio::fs::OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    open_options.mode(0o600);
+    let mut file = match open_options.open(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("creating temp upload file: {e}"))
+                .into_response()
+        }
+    };
+
+    let mut stream = request.into_body().into_data_stream();
+    let mut total: u64 = 0;
+    loop {
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                if let Err(e) = file.write_all(&chunk).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return err(StatusCode::INTERNAL_SERVER_ERROR, format!("writing upload: {e}")).into_response();
+                }
+                total += chunk.len() as u64;
+            }
+            Some(Err(e)) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return err(StatusCode::BAD_REQUEST, format!("reading upload body: {e}")).into_response();
+            }
+            None => break,
+        }
     }
-    if body.len() > 64 * 1024 * 1024 {
-        return err(StatusCode::PAYLOAD_TOO_LARGE, "objects capped at 64MiB over this API").into_response();
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("flushing upload: {e}")).into_response();
+    }
+    drop(file);
+
+    if total == 0 {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return err(StatusCode::BAD_REQUEST, "empty body").into_response();
     }
 
     let (reply, rx) = oneshot::channel();
     if state
         .cmd_tx
-        .send(ApiCommand::PutObject { plaintext: body.to_vec(), reply })
+        .send(ApiCommand::PutObject { tmp_path: tmp_path.clone(), size: total, reply })
         .await
         .is_err()
     {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
     }
 
-    match rx.await {
+    let result = rx.await;
+    // The node loop has finished reading tmp_path by the time it replies
+    // (success or failure) — safe to clean up either way.
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    match result {
         Ok(Ok(hash)) => (
             StatusCode::CREATED,
             Json(PutResponse { hash: hex::encode(hash) }),
@@ -124,6 +203,67 @@ fn parse_hash(hash_hex: &str) -> Result<[u8; 32], (StatusCode, Json<ErrorRespons
     bytes
         .try_into()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "hash must be exactly 32 bytes"))
+}
+
+fn io_err(e: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
+}
+
+/// Build a streaming HTTP body for `hash`, which the caller has already
+/// confirmed is fully present in local storage (root + every chunk, if
+/// any). Reads and decrypts one chunk at a time in a blocking task, handing
+/// each off through a small bounded channel — the channel's capacity is
+/// the backpressure: this can't run far ahead of what the client is
+/// actually consuming, so peak memory for the whole GET stays on the order
+/// of one chunk regardless of the object's total size.
+fn stream_object(blob_store: Arc<storage::BlobStore>, object_key: [u8; 32], hash: [u8; 32]) -> Body {
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(2);
+    tokio::task::spawn_blocking(move || {
+        let envelope = match storage::read_root_envelope(&blob_store, &object_key, &hash) {
+            Ok(Some(e)) => e,
+            Ok(None) => {
+                let _ = tx.blocking_send(Err(io_err("object vanished from local storage")));
+                return;
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(io_err(e)));
+                return;
+            }
+        };
+        match envelope {
+            storage::Envelope::Inline(data) => {
+                let _ = tx.blocking_send(Ok(Bytes::from(data)));
+            }
+            storage::Envelope::Chunked { chunk_hashes, .. } => {
+                for h in chunk_hashes {
+                    let ct = match blob_store.get(&h) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => {
+                            let _ = tx.blocking_send(Err(io_err("chunk vanished from local storage")));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(io_err(e)));
+                            return;
+                        }
+                    };
+                    let pt = match storage::decrypt_object(&object_key, &ct) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx.blocking_send(Err(io_err(e)));
+                            return;
+                        }
+                    };
+                    if tx.blocking_send(Ok(Bytes::from(pt))).is_err() {
+                        return; // client disconnected — receiver dropped
+                    }
+                }
+            }
+        }
+    });
+    Body::from_stream(futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }))
 }
 
 async fn get_object(
@@ -150,12 +290,18 @@ async fn get_object(
     }
 
     match rx.await {
-        Ok(Ok(Some(data))) => (
-            StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/octet-stream")],
-            data,
-        )
-            .into_response(),
+        Ok(Ok(Some(handle))) => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&handle.size.to_string()) {
+                resp_headers.insert(axum::http::header::CONTENT_LENGTH, v);
+            }
+            let body = stream_object(handle.blob_store, handle.object_key, hash);
+            (StatusCode::OK, resp_headers, body).into_response()
+        }
         Ok(Ok(None)) => err(StatusCode::NOT_FOUND, "object not found locally or on any connected peer").into_response(),
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
@@ -199,6 +345,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/objects", post(put_object))
         .route("/v1/objects/:hash", get(get_object).head(head_object))
+        // No size cap on objects stored through this API (see PutObject) —
+        // axum defaults to 2MiB otherwise, which would silently 413 anything
+        // bigger before it ever reaches put_object.
+        .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
 
