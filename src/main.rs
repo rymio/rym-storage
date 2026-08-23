@@ -142,6 +142,25 @@ fn print_usage() {
          --self-addr registers THIS node's own dialable address the first time it's\n      \
          missing from the peer list — without it, a newly-added peer has no way to\n      \
          dial back to this node after its own restart.\n\n  \
+         rym-storage admin-rotate --data-dir DIR\n      \
+         Requires admin.key. Generates a fresh admin key, has the OLD key sign a\n      \
+         rotation proof for it, bumps + saves the config. Propagates to every other\n      \
+         node automatically via config-sync, same as add-peer — no manual per-node\n      \
+         action needed. Only works while you still HOLD the old key; for after it's\n      \
+         lost or leaked, see admin-force-trust below.\n\n  \
+         rym-storage admin-force-trust --data-dir DIR --force\n      \
+         [--new-admin-verify-key HEX]\n      \
+         Emergency recovery when the old admin.key is gone and admin-rotate isn't\n      \
+         possible. Without --new-admin-verify-key: generates a fresh admin key HERE,\n      \
+         forces this node to trust it, self-signs (this becomes the new admin\n      \
+         machine). With --new-admin-verify-key HEX: forces THIS node to trust that\n      \
+         key without holding it (unsigned/bootstrap state, like a fresh `join`, but\n      \
+         keeps this node's existing peers/datasets instead of wiping them). Must be\n      \
+         run once per node either way — there is no way to automatically propagate\n      \
+         trust in a new key without the old key's authorization, by design. --force\n      \
+         is required and is not a formality: this bypasses normal signature\n      \
+         verification, so only use it once you've confirmed the new key's legitimacy\n      \
+         yourself.\n\n  \
          rym-storage dataset-init --data-dir DIR --name NAME\n      \
          Generates this dataset's writer signing key locally. Prints the writer-\n      \
          verify-key for the admin to register with add-dataset. Run wherever you'll\n      \
@@ -217,6 +236,8 @@ async fn main() -> Result<()> {
         "init" => cmd_init(&args)?,
         "join" => cmd_join(&args)?,
         "add-peer" => cmd_add_peer(&args)?,
+        "admin-rotate" => cmd_admin_rotate(&args)?,
+        "admin-force-trust" => cmd_admin_force_trust(&args)?,
         "dataset-init" => cmd_dataset_init(&args)?,
         "add-dataset" => cmd_add_dataset(&args)?,
         "dataset-publish" => cmd_dataset_publish(&args)?,
@@ -341,6 +362,7 @@ fn cmd_join(args: &[String]) -> Result<()> {
         peers: Vec::new(),
         datasets: Vec::new(),
         signature_hex: None,
+        rotation_hex: None,
     };
     cfg.save(&paths.config)?;
 
@@ -415,6 +437,180 @@ fn cmd_add_peer(args: &[String]) -> Result<()> {
             "⚠ this node ({local_peer_id}) is not itself in the peer list — other nodes won't \
              be able to dial back to it once they restart. Re-run with --self-addr <this node's \
              dialable multiaddr> to fix that."
+        );
+    }
+    Ok(())
+}
+
+/// Rename an existing `admin.key` aside (owner-only, same permissions
+/// carried over) rather than deleting it outright — a safety net for the
+/// legitimate-operator case (undo, audit trail), not a claim that it's
+/// still safe to trust if this rotation was prompted by a suspected leak.
+/// Shared by `admin-rotate` and `admin-force-trust`, both of which replace
+/// this node's admin.key.
+fn backup_existing_admin_key(paths: &Paths) -> Result<Option<PathBuf>> {
+    if !paths.admin_key.exists() {
+        return Ok(None);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_path = paths.root.join(format!("admin.key.rotated-{ts}"));
+    std::fs::rename(&paths.admin_key, &backup_path)
+        .with_context(|| format!("backing up {} to {}", paths.admin_key.display(), backup_path.display()))?;
+    Ok(Some(backup_path))
+}
+
+/// Planned admin-key rotation: run from the node that already holds the
+/// CURRENT admin.key. Generates a fresh key, has the old key sign a
+/// rotation proof for it (see `config::sign_admin_rotation`), and saves a
+/// new config carrying both — every other node adopts it automatically via
+/// ordinary config-sync (see `ClusterConfig::merge_incoming`'s rotation
+/// branch), no manual per-node action needed. This is the case where "a
+/// graceful recovery path" is actually possible: it requires the old key,
+/// so it's for rotating on a schedule or ahead of e.g. an operator
+/// departing — not for after the old key is already gone (see
+/// `admin-force-trust` for that).
+fn cmd_admin_rotate(args: &[String]) -> Result<()> {
+    let data_dir = arg_value(args, "--data-dir", None)?;
+    let paths = Paths::new(&data_dir);
+
+    let old_admin_key = identity::load_or_generate_signing_key(&paths.admin_key).context(
+        "admin-rotate requires admin.key to be present (run `init` first, on the admin's machine)",
+    )?;
+    let mut cfg = ClusterConfig::load(&paths.config)?;
+    cfg.verify()
+        .context("existing config's signature doesn't verify — refusing to build on it")?;
+
+    let new_admin_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let new_verify_key_hex = hex::encode(new_admin_key.verifying_key().to_bytes());
+    let old_verify_key_hex = hex::encode(old_admin_key.verifying_key().to_bytes());
+    let new_version = cfg.version + 1;
+
+    cfg.rotation_hex = Some(config::sign_admin_rotation(&old_admin_key, new_version, &new_verify_key_hex));
+    cfg.admin_verify_key_hex = new_verify_key_hex.clone();
+    cfg.version = new_version;
+    cfg.sign(&new_admin_key);
+    cfg.save(&paths.config)?;
+
+    let backup = backup_existing_admin_key(&paths)?;
+    crate::fsutil::write_private_atomic(&paths.admin_key, &new_admin_key.to_bytes())
+        .with_context(|| format!("writing new admin key to {}", paths.admin_key.display()))?;
+
+    println!("Rotated admin key. Cluster config now at version {new_version}.");
+    println!("  old admin-verify-key: {old_verify_key_hex}");
+    println!("  new admin-verify-key: {new_verify_key_hex}");
+    if let Some(p) = backup {
+        println!(
+            "  old admin.key backed up to {} — securely delete it once you've confirmed the \
+             rotation propagated everywhere, especially if this rotation was prompted by a \
+             suspected leak of the old key.",
+            p.display()
+        );
+    }
+    println!(
+        "This propagates automatically via config-sync to every other node, the same way any \
+         other config change does (add-peer, add-dataset, ...) — no manual per-node action \
+         needed, unlike the old admin-key-loss recovery path."
+    );
+    Ok(())
+}
+
+/// Emergency admin-key recovery for when the OLD key is genuinely gone
+/// (lost, or compromised so it can no longer be trusted) — `admin-rotate`
+/// isn't possible without it, since a rotation proof can only be produced
+/// by the key being rotated away from. There is no way to make this fully
+/// automatic without breaking the whole point of pinning an admin key: if
+/// a higher version with a self-consistent signature were enough on its
+/// own, anyone could mint their own admin identity. So this still has to
+/// be run once per node (an inherent property of losing the key, not a
+/// gap in this command) — what it fixes relative to the old "re-`join`
+/// every node" recovery path is that it (a) doesn't require the old key at
+/// all, (b) preserves the existing peer list/datasets/swarm+object keys
+/// instead of wiping them back to empty, and (c) is a single explicit,
+/// clearly-named command instead of hand-editing `cluster.toml`.
+///
+/// Two-step workflow across the cluster:
+/// 1. On ONE node (the new admin machine): `admin-force-trust --force`
+///    with no `--new-admin-verify-key` — generates a fresh admin key here,
+///    forces this node's own config to trust it, and self-signs (this
+///    node ends up with a fully valid config, since it holds the new key).
+/// 2. On every OTHER node: `admin-force-trust --new-admin-verify-key
+///    <hex from step 1> --force` — forces trust in that key without
+///    holding it, leaving this node's config unsigned (same bootstrap
+///    state as a freshly-`join`ed node) until it syncs a properly-signed
+///    version from the step-1 node (or any node that already has it) via
+///    ordinary config-sync cascading.
+fn cmd_admin_force_trust(args: &[String]) -> Result<()> {
+    let data_dir = arg_value(args, "--data-dir", None)?;
+    if !args.iter().any(|a| a == "--force") {
+        return Err(anyhow!(
+            "admin-force-trust bypasses this cluster's normal cryptographic verification of \
+             admin-key changes — pass --force to confirm you've established the new admin key's \
+             legitimacy some other way (e.g. directly from whoever now holds it), not just via \
+             a signature this tool can check"
+        ));
+    }
+    let new_verify_key_arg = arg_value(args, "--new-admin-verify-key", None).ok();
+    let paths = Paths::new(&data_dir);
+    let mut cfg = ClusterConfig::load(&paths.config)?;
+
+    let (new_verify_key_hex, holds_new_key) = match new_verify_key_arg {
+        Some(hex_str) => {
+            let bytes = hex::decode(&hex_str).context("--new-admin-verify-key must be hex")?;
+            if bytes.len() != 32 {
+                return Err(anyhow!("--new-admin-verify-key must be exactly 32 bytes (64 hex chars)"));
+            }
+            (hex_str, false)
+        }
+        None => {
+            let backup = backup_existing_admin_key(&paths)?;
+            if let Some(p) = &backup {
+                println!("Backed up existing admin.key to {}", p.display());
+            }
+            let new_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+            crate::fsutil::write_private_atomic(&paths.admin_key, &new_key.to_bytes())
+                .with_context(|| format!("writing new admin key to {}", paths.admin_key.display()))?;
+            (hex::encode(new_key.verifying_key().to_bytes()), true)
+        }
+    };
+
+    cfg.admin_verify_key_hex = new_verify_key_hex.clone();
+    cfg.rotation_hex = None; // no valid rotation proof is possible on this path — see doc comment above
+    cfg.signature_hex = None;
+    if holds_new_key {
+        // Bump + self-sign ONLY here, not on a trust-only node below — this
+        // is what makes ordinary config-sync ("higher version wins") do the
+        // rest of the propagation for free, with no protocol changes. Every
+        // trust-only node keeps whatever version it already had (still
+        // unsigned, so it starts this node in the same bootstrap-trust
+        // state a fresh `join` would), which is guaranteed to compare as
+        // OLDER than this node's bumped-and-signed version the moment they
+        // reconnect — if both sides bumped independently instead, they
+        // could land on the same version with different (signed vs
+        // unsigned) content, which config-sync's version-only comparison
+        // has no way to break the tie on.
+        cfg.version += 1;
+        let new_key = identity::load_or_generate_signing_key(&paths.admin_key)?;
+        cfg.sign(&new_key);
+    }
+    cfg.save(&paths.config)?;
+
+    println!("Forced admin key to {new_verify_key_hex} (cluster config now at version {}).", cfg.version);
+    if holds_new_key {
+        println!("This node now holds the new admin.key and its config is fully signed.");
+        println!(
+            "Run `admin-force-trust --data-dir <dir> --new-admin-verify-key {new_verify_key_hex} \
+             --force` on every OTHER node in the cluster — this does not propagate on its own to \
+             nodes that haven't already been told to trust the new key."
+        );
+    } else {
+        println!(
+            "This node now trusts {new_verify_key_hex} but its own config is unsigned until it \
+             syncs a properly-signed version from a node that holds the new admin.key (same \
+             bootstrap state as a freshly-`join`ed node) — its peers/datasets are preserved \
+             either way, unlike `join`."
         );
     }
     Ok(())
@@ -737,7 +933,7 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     match cfg.object_key() {
         Ok(object_key) => {
             for manifest in manifests.values() {
-                materialize_dataset(&mut swarm, &blob_store, object_key, &paths, manifest, &materialized_index, &mut pending_gets);
+                materialize_dataset(&mut swarm, &blob_store, object_key, &paths, manifest, &cfg.peers, &materialized_index, &mut pending_gets);
             }
         }
         Err(e) => tracing::warn!(error = %e, "bad object key — can't materialize datasets at startup"),
@@ -833,6 +1029,7 @@ async fn cmd_run(args: &[String]) -> Result<()> {
                                 &d.writer_verify_key_hex,
                                 &manifest_path,
                                 &mut manifests,
+                                &cfg.peers,
                                 &materialized_index,
                                 &mut pending_gets,
                             ),
@@ -896,6 +1093,7 @@ fn reload_dataset_manifest_from_disk(
     writer_verify_key_hex: &str,
     manifest_path: &std::path::Path,
     manifests: &mut HashMap<String, DatasetManifest>,
+    known_peers: &[PeerEntry],
     materialized_index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) {
@@ -912,7 +1110,7 @@ fn reload_dataset_manifest_from_disk(
     match entry.merge_incoming(loaded, writer_verify_key_hex) {
         Ok(true) => {
             tracing::info!(dataset = %name, new_version = entry.version, "picked up dataset manifest change from disk");
-            materialize_dataset(swarm, blob_store, object_key, paths, entry, materialized_index, pending_gets);
+            materialize_dataset(swarm, blob_store, object_key, paths, entry, known_peers, materialized_index, pending_gets);
         }
         Ok(false) => {}
         Err(e) => tracing::warn!(dataset = %name, error = %e, "dataset manifest on disk didn't verify — ignoring"),
@@ -998,6 +1196,7 @@ fn materialize_dataset(
     object_key: [u8; 32],
     paths: &Paths,
     manifest: &DatasetManifest,
+    known_peers: &[PeerEntry],
     index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) {
@@ -1046,6 +1245,7 @@ fn materialize_dataset(
                 dest,
                 index: index.clone(),
             },
+            known_peers,
             pending_gets,
         );
     }
@@ -1165,13 +1365,15 @@ fn finish_get(
 /// peers not yet tried *for the blob `hash` currently names*; on
 /// OutboundFailure (timeout, no connection, unsupported protocol) or an
 /// explicit "I don't have it" response, we pop the next one and retry, so a
-/// single unresponsive peer doesn't strand the request. `peer_pool` is the
-/// full connected-peer snapshot taken when the request started, used to
-/// refill `candidates` each time `hash` moves on to a new chunk — a
-/// different chunk of the same object may live on a different peer. `size`
-/// is the object's total plaintext size, known once the root has been seen
-/// (0 until then) — carried along so `finish_get` can report it without
-/// needing to re-derive it.
+/// single unresponsive peer doesn't strand the request. `peer_pool` is
+/// every peer this node's cluster config knows about (not just currently
+/// connected — see `candidate_peers`), used to rebuild `candidates` each
+/// time `hash` moves on to a new chunk — a different chunk of the same
+/// object may live on a different peer, and a peer that wasn't connected
+/// when the request started may be by then. `size` is the object's total
+/// plaintext size, known once the root has been seen (0 until then) —
+/// carried along so `finish_get` can report it without needing to
+/// re-derive it.
 struct PendingGet {
     completion: GetCompletion,
     object_key: [u8; 32],
@@ -1179,22 +1381,52 @@ struct PendingGet {
     size: u64,
     stage: FetchStage,
     candidates: std::collections::VecDeque<PeerId>,
-    peer_pool: Vec<PeerId>,
+    peer_pool: Vec<PeerEntry>,
+}
+
+/// Every peer worth trying for one blob request, in order: currently
+/// connected peers first (fast path — no dial needed), then every other
+/// peer in `known_peers` that isn't connected yet. For each of the latter,
+/// registers its configured address with the swarm (`add_peer_address`) so
+/// `send_request` can dial it on demand — libp2p-request-response queues a
+/// request and dials automatically for a peer it has an address for but no
+/// live connection to, but does nothing for a peer it has no address for
+/// at all, which is what made GetObject previously unable to find an
+/// object on a cluster member it just hadn't happened to connect to yet.
+fn candidate_peers(swarm: &mut Swarm<RymBehaviour>, known_peers: &[PeerEntry]) -> std::collections::VecDeque<PeerId> {
+    let local = *swarm.local_peer_id();
+    let connected: Vec<PeerId> = swarm.connected_peers().cloned().collect();
+    let mut order: std::collections::VecDeque<PeerId> = connected.iter().cloned().collect();
+    for p in known_peers {
+        let Ok(pid) = p.peer_id.parse::<PeerId>() else { continue };
+        if pid == local || connected.contains(&pid) {
+            continue;
+        }
+        let Ok(addr) = p.addr.parse::<Multiaddr>() else { continue }; // no usable address — can't dial, skip
+        swarm.add_peer_address(pid, addr);
+        if !order.contains(&pid) {
+            order.push_back(pid);
+        }
+    }
+    order
 }
 
 /// Resolve `hash` to `completion` — reply/materialize immediately if it's
 /// already fully local (bounded, cheap root read, same reasoning as before
-/// — see `storage::CHUNK_SIZE`), otherwise start fetching it from connected
-/// peers. Shared by HTTP GetObject requests (`handle_api_command`) and the
-/// dataset materializer (`materialize_dataset`, triggered on manifest
-/// adoption), which both need exactly the same "check local, chunk-by-chunk
-/// peer fallback, cache as it arrives" behavior.
+/// — see `storage::CHUNK_SIZE`), otherwise start fetching it from a peer —
+/// connected ones tried first, then any other peer in `known_peers` (dialed
+/// on demand — see `candidate_peers`), not just whoever happened to be
+/// connected when the request started. Shared by HTTP GetObject requests
+/// (`handle_api_command`) and the dataset materializer (`materialize_dataset`,
+/// triggered on manifest adoption), which both need exactly the same "check
+/// local, chunk-by-chunk peer fallback, cache as it arrives" behavior.
 fn start_get(
     swarm: &mut Swarm<RymBehaviour>,
     blob_store: &std::sync::Arc<storage::BlobStore>,
     object_key: [u8; 32],
     hash: [u8; 32],
     completion: GetCompletion,
+    known_peers: &[PeerEntry],
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) {
     let envelope = match storage::read_root_envelope(blob_store, &object_key, &hash) {
@@ -1218,11 +1450,10 @@ fn start_get(
                     return;
                 }
                 // At least one chunk isn't local — fetch the missing ones
-                // from connected peers, chunk by chunk, one candidate peer
-                // at a time per chunk (same no-fan-out philosophy as
-                // everything else in this GET path), caching each to disk
-                // as it arrives instead of buffering it in memory.
-                let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
+                // from a peer, chunk by chunk, one candidate peer at a time
+                // per chunk (same no-fan-out philosophy as everything else
+                // in this GET path), caching each to disk as it arrives
+                // instead of buffering it in memory.
                 let pending = PendingGet {
                     completion,
                     object_key,
@@ -1230,7 +1461,7 @@ fn start_get(
                     size: total_size,
                     stage: FetchStage::Chunks { remaining: chunk_hashes.into() },
                     candidates: std::collections::VecDeque::new(),
-                    peer_pool,
+                    peer_pool: known_peers.to_vec(),
                 };
                 drive_pending_get(swarm, blob_store, pending, pending_gets);
                 return;
@@ -1238,12 +1469,12 @@ fn start_get(
         }
     }
 
-    // Root itself isn't local — try connected peers one at a time until one
+    // Root itself isn't local — try candidate peers one at a time until one
     // answers with data, a real "I don't have it", or we run out of
     // candidates. No fan-out/racing multiple peers at once by design —
     // simple and enough for a small trusted cluster.
-    let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
-    if peer_pool.is_empty() {
+    let candidates = candidate_peers(swarm, known_peers);
+    if candidates.is_empty() {
         finish_get(completion, object_key, blob_store, hash, Ok(None));
         return;
     }
@@ -1253,8 +1484,8 @@ fn start_get(
         hash,
         size: 0, // unknown until the root arrives
         stage: FetchStage::Root,
-        candidates: peer_pool.iter().cloned().collect(),
-        peer_pool,
+        candidates,
+        peer_pool: known_peers.to_vec(),
     };
     dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
 }
@@ -1325,7 +1556,7 @@ fn handle_api_command(
                     return Ok(());
                 }
             };
-            start_get(swarm, blob_store, object_key, hash, GetCompletion::Http(reply), pending_gets);
+            start_get(swarm, blob_store, object_key, hash, GetCompletion::Http(reply), &cfg.peers, pending_gets);
         }
         ApiCommand::DatasetStatus { name, reply } => {
             let idx = materialized_index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1430,7 +1661,7 @@ fn drive_pending_get(
         }
 
         pending.hash = next_hash;
-        pending.candidates = pending.peer_pool.iter().cloned().collect();
+        pending.candidates = candidate_peers(swarm, &pending.peer_pool);
         dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
         return;
     }
@@ -1543,7 +1774,7 @@ fn handle_event(
                                         tracing::error!(error = %e, dataset = %name, "failed to persist synced dataset manifest");
                                     }
                                     match cfg.object_key() {
-                                        Ok(object_key) => materialize_dataset(swarm, blob_store, object_key, paths, entry, materialized_index, pending_gets),
+                                        Ok(object_key) => materialize_dataset(swarm, blob_store, object_key, paths, entry, &cfg.peers, materialized_index, pending_gets),
                                         Err(e) => tracing::warn!(error = %e, dataset = %name, "bad object key — can't materialize"),
                                     }
                                 }

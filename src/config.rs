@@ -68,6 +68,57 @@ pub struct ClusterConfig {
     /// config (everything above, with `signature` itself excluded).
     #[serde(default)]
     pub signature_hex: Option<String>,
+    /// Proof that the PREVIOUS admin key authorized changing
+    /// `admin_verify_key_hex` to what it is now — a hex-encoded ed25519
+    /// signature by the *old* admin key over `rotation_message(version,
+    /// admin_verify_key_hex)` (see `sign_admin_rotation`/`verify_rotation`).
+    /// `None` for a config that's never been through a planned rotation —
+    /// the common case. Checked independently of `signature_hex` (which
+    /// remains, unchanged in meaning, the *current* key's self-signature)
+    /// — see `merge_incoming`. `#[serde(default)]` so a `cluster.toml`
+    /// written before this field existed still loads fine.
+    #[serde(default)]
+    pub rotation_hex: Option<String>,
+}
+
+/// The exact bytes a rotation signature covers — domain-separated (so a
+/// signature meant for this purpose can't be confused with a signature
+/// meant for anything else this codebase signs) and bound to both the
+/// version the rotation takes effect at and the specific new key, so a
+/// captured rotation signature can't be replayed to justify a different
+/// version or a different new key later.
+fn rotation_message(new_version: u64, new_admin_verify_key_hex: &str) -> Vec<u8> {
+    format!("rym-storage-admin-rotation:v{new_version}:{new_admin_verify_key_hex}").into_bytes()
+}
+
+/// Produce the rotation proof for `cmd_admin_rotate`: called with the OLD
+/// admin key (the one a config's current holders already trust) to
+/// authorize handing off to `new_admin_verify_key_hex` as of `new_version`.
+pub fn sign_admin_rotation(old_admin_key: &SigningKey, new_version: u64, new_admin_verify_key_hex: &str) -> String {
+    let msg = rotation_message(new_version, new_admin_verify_key_hex);
+    let sig: Signature = old_admin_key.sign(&msg);
+    hex::encode(sig.to_bytes())
+}
+
+/// The other half of `sign_admin_rotation` — used by `merge_incoming` to
+/// check that a config claiming a new admin key was actually authorized by
+/// the old one this node already trusts, not just self-consistently signed
+/// by whoever minted the new key (which anyone can do for their own key).
+fn verify_admin_rotation(
+    old_admin_verify_key_hex: &str,
+    rotation_hex: &str,
+    new_version: u64,
+    new_admin_verify_key_hex: &str,
+) -> Result<()> {
+    let sig_bytes = hex::decode(rotation_hex).context("bad rotation signature hex")?;
+    let sig = Signature::from_slice(&sig_bytes).context("malformed rotation signature")?;
+    let vk_bytes = hex::decode(old_admin_verify_key_hex).context("bad old admin verify key hex")?;
+    let vk = VerifyingKey::from_bytes(
+        vk_bytes.as_slice().try_into().map_err(|_| anyhow!("old admin verify key must be 32 bytes"))?,
+    )
+    .context("bad old admin verify key")?;
+    let msg = rotation_message(new_version, new_admin_verify_key_hex);
+    vk.verify(&msg, &sig).context("rotation signature invalid")
 }
 
 impl ClusterConfig {
@@ -151,11 +202,29 @@ impl ClusterConfig {
     /// Merge an incoming config learned from a peer. Only replaces `self`
     /// if the incoming one is newer AND verifies against its own embedded
     /// admin key. Returns true if we adopted it.
+    ///
+    /// A config claiming a *different* admin key than the one this node
+    /// already trusts is only accepted if it also carries a valid rotation
+    /// proof — a signature by the OLD (currently trusted) key over this
+    /// exact new key at this exact version (see `sign_admin_rotation`,
+    /// `cmd_admin_rotate`). Without that, anyone could mint their own
+    /// keypair, build a self-consistent config around it, and have it
+    /// adopted just because the version number is higher — the whole point
+    /// of pinning an admin key in the first place is that a higher version
+    /// alone isn't supposed to be enough.
     pub fn merge_incoming(&mut self, incoming: ClusterConfig) -> Result<bool> {
         if incoming.admin_verify_key_hex != self.admin_verify_key_hex {
-            return Err(anyhow!(
-                "incoming config signed by a different admin key — refusing to merge"
-            ));
+            incoming.verify()?; // must still self-verify under the NEW key
+            let rotation_hex = incoming.rotation_hex.as_deref().ok_or_else(|| {
+                anyhow!("incoming config claims a different admin key with no rotation proof — refusing to merge")
+            })?;
+            verify_admin_rotation(&self.admin_verify_key_hex, rotation_hex, incoming.version, &incoming.admin_verify_key_hex)
+                .context("incoming config's admin-key rotation proof is invalid — refusing to merge")?;
+            if incoming.version > self.version {
+                *self = incoming;
+                return Ok(true);
+            }
+            return Ok(false);
         }
         incoming.verify()?;
         if incoming.version > self.version {
@@ -185,6 +254,7 @@ pub fn new_cluster(admin_key: &SigningKey) -> ClusterConfig {
         peers: Vec::new(),
         datasets: Vec::new(),
         signature_hex: None,
+        rotation_hex: None,
     };
     cfg.sign(admin_key);
     cfg
@@ -280,6 +350,83 @@ mod tests {
         forged.version = 1;
         forged.peers.push(PeerEntry { peer_id: "attacker".into(), addr: "/ip4/6.6.6.6/tcp/1".into() });
         forged.sign(&attacker_key); // wrong key — signature won't match admin_verify_key_hex
+
+        assert!(cfg.merge_incoming(forged).is_err());
+    }
+
+    #[test]
+    fn merge_incoming_accepts_properly_authorized_rotation() {
+        let old_admin_key = admin();
+        let mut cfg = new_cluster(&old_admin_key);
+
+        let new_admin_key = admin();
+        let new_verify_key_hex = hex::encode(new_admin_key.verifying_key().to_bytes());
+        let mut rotated = cfg.clone();
+        rotated.version = 1;
+        rotated.admin_verify_key_hex = new_verify_key_hex.clone();
+        rotated.rotation_hex = Some(sign_admin_rotation(&old_admin_key, 1, &new_verify_key_hex));
+        rotated.sign(&new_admin_key); // self-signed by the NEW key, as normal going forward
+
+        assert!(cfg.merge_incoming(rotated).unwrap());
+        assert_eq!(cfg.admin_verify_key_hex, new_verify_key_hex);
+        assert_eq!(cfg.version, 1);
+
+        // Steady state afterward: further updates just need the new key's
+        // ordinary self-signature, same as any non-rotation update.
+        let mut next = cfg.clone();
+        next.version = 2;
+        next.sign(&new_admin_key);
+        assert!(cfg.merge_incoming(next).unwrap());
+    }
+
+    #[test]
+    fn merge_incoming_rejects_rotation_with_no_proof() {
+        let old_admin_key = admin();
+        let mut cfg = new_cluster(&old_admin_key);
+
+        let new_admin_key = admin();
+        let mut rotated = cfg.clone();
+        rotated.version = 1;
+        rotated.admin_verify_key_hex = hex::encode(new_admin_key.verifying_key().to_bytes());
+        rotated.sign(&new_admin_key); // self-consistent, but no rotation_hex — anyone can do this for their own key
+
+        assert!(cfg.merge_incoming(rotated).is_err());
+    }
+
+    #[test]
+    fn merge_incoming_rejects_rotation_signed_by_wrong_old_key() {
+        let old_admin_key = admin();
+        let mut cfg = new_cluster(&old_admin_key);
+
+        let attacker_key = admin(); // NOT the real old admin key
+        let new_admin_key = admin();
+        let new_verify_key_hex = hex::encode(new_admin_key.verifying_key().to_bytes());
+        let mut rotated = cfg.clone();
+        rotated.version = 1;
+        rotated.admin_verify_key_hex = new_verify_key_hex.clone();
+        rotated.rotation_hex = Some(sign_admin_rotation(&attacker_key, 1, &new_verify_key_hex));
+        rotated.sign(&new_admin_key);
+
+        assert!(cfg.merge_incoming(rotated).is_err());
+    }
+
+    #[test]
+    fn merge_incoming_rejects_replayed_rotation_for_a_different_new_key() {
+        let old_admin_key = admin();
+        let mut cfg = new_cluster(&old_admin_key);
+
+        let legitimate_new_key = admin();
+        let legitimate_hex = hex::encode(legitimate_new_key.verifying_key().to_bytes());
+        // A real rotation proof for `legitimate_new_key` — but an attacker
+        // tries to reuse it (replay) to vouch for THEIR OWN key instead.
+        let real_rotation_sig = sign_admin_rotation(&old_admin_key, 1, &legitimate_hex);
+
+        let attacker_new_key = admin();
+        let mut forged = cfg.clone();
+        forged.version = 1;
+        forged.admin_verify_key_hex = hex::encode(attacker_new_key.verifying_key().to_bytes());
+        forged.rotation_hex = Some(real_rotation_sig); // doesn't match this key or this message
+        forged.sign(&attacker_new_key);
 
         assert!(cfg.merge_incoming(forged).is_err());
     }

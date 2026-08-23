@@ -8,18 +8,22 @@ bakes private-network membership and encryption-at-rest in from the start,
 at the cost of being a much smaller, single-purpose piece of software).
 
 Builds and runs. `cargo test` covers it two ways (see "Testing" below):
-38 unit tests for the pure/security-relevant logic (encryption and
+44 unit tests for the pure/security-relevant logic (encryption and
 tamper-detection, chunk envelope encode/decode + exact-boundary chunking,
-config/manifest signature verification including forged-signature and
-wrong-admin-key rejection, path-traversal rejection, GC's live-set
-selection, CLI arg parsing), plus 3 black-box integration tests that spawn
-the real binary — one or two nodes — and drive it over the actual HTTP API
-and CLI the way an operator would: a single-node PUT/GET/HEAD/DELETE
-round-trip, two-node dataset replication + automatic materialization +
-health-endpoint reporting, and GC reclaiming a superseded dataset blob
-while leaving a direct PUT and the current dataset content untouched. On
-top of that, it's also been manually exercised end to end, repeatedly, on
-localhost:
+config/manifest signature verification including forged-signature,
+wrong-admin-key, and forged/replayed-rotation rejection, path-traversal
+rejection, GC's live-set selection, TLS cert generation, CLI arg parsing),
+plus 7 black-box integration tests that spawn the real binary — one, two,
+or three nodes — and drive it over the actual HTTP API and CLI the way an
+operator would: a single-node PUT/GET/HEAD/DELETE round-trip (plain HTTP
+and HTTPS), two-node dataset replication with automatic materialization
+and health-endpoint reporting, GC reclaiming a superseded dataset blob
+while leaving a direct PUT and the current dataset content untouched, a
+GetObject fetching from a cluster peer it had genuinely never connected to
+before, and both admin-key recovery paths (`admin-rotate` propagating
+automatically via gossip, `admin-force-trust` recovering without losing a
+node's peer list). On top of that, it's also been manually exercised end
+to end, repeatedly, on localhost:
 
 - **Single node**: `init` → `run` → HTTP `PUT`/`GET`/`HEAD` round-trip,
   auth rejection, malformed/oversized-hash rejection, path-traversal
@@ -176,13 +180,67 @@ Three keys, three jobs:
 |---|---|---|---|
 | **swarm key** (`swarm_key_hex`) | every node | who can join the private network at all | `add-peer`/re-sign with a new key, then roll every node |
 | **object key** (`object_key_hex`) | every node | who can decrypt stored objects | same — replicated via config-sync like everything else in `ClusterConfig` |
-| **admin key** (`admin.key`, local file, not in config) | whoever runs `init`/`add-peer` | who can authorize changes to the peer list / config version bump | generate a new one; every node needs the new `admin_verify_key_hex` (this currently requires re-`join`ing nodes — see Known limitations) |
+| **admin key** (`admin.key`, local file, not in config) | whoever runs `init`/`add-peer` | who can authorize changes to the peer list / config version bump | `admin-rotate` (if you still hold the old key) — propagates automatically. `admin-force-trust` (if you don't) — run once per node, no auto-propagation possible. See "Admin key rotation & recovery" below. |
 
 Every `ClusterConfig` is signed by the admin key and carries the admin's
 *public* verify key inline. A node only accepts a config replicated to it
 if the signature checks out against the verify key already baked into its
 own config — a malicious peer can't just broadcast a higher `version`
 with peers of its choosing.
+
+### Admin key rotation & recovery
+
+Two commands, for two different situations:
+
+**You still have the old key — `admin-rotate`.** Generates a fresh admin
+key, has the OLD key sign a rotation proof for it (a signature over the
+new key + the version the rotation takes effect at — see
+`config::sign_admin_rotation`), and saves a config carrying both. Every
+other node adopts it automatically the same way it adopts any other config
+change — `ClusterConfig::merge_incoming` treats "a config claiming a
+different admin key" as acceptable *only* if it carries a rotation proof
+that verifies against the OLD key the node already trusts; without a valid
+proof, a self-consistent config for a brand new key is rejected regardless
+of its version, precisely to stop anyone who can mint their own keypair
+from getting it adopted just by claiming a higher version number.
+
+**The old key is gone (lost, or compromised) — `admin-force-trust`.** No
+rotation proof is possible without the old key, so this can't propagate
+itself — there is no way around that without breaking the reason an admin
+key exists at all. What it fixes relative to the old "re-`join` every
+node" recovery path: it doesn't need the old key, and it preserves the
+node's existing peer list/datasets/swarm+object keys instead of wiping
+them back to empty (`join` resets peers to empty; this doesn't touch them).
+Two steps:
+
+```bash
+# 1. On ONE node — the new admin machine — generate a fresh key here and
+#    force this node to trust (and self-sign with) it:
+rym-storage admin-force-trust --data-dir ./node-a --force
+# prints the new admin-verify-key
+
+# 2. On every OTHER node — force it to trust that same key, without
+#    holding it (this node's config goes unsigned until it syncs a
+#    properly-signed version from step 1, same bootstrap state as a
+#    freshly-`join`ed node — but its peers/datasets survive intact):
+rym-storage admin-force-trust --data-dir ./node-b \
+    --new-admin-verify-key <hex from step 1> --force
+```
+
+`--force` is required and isn't a formality — it's confirming you've
+established the new key's legitimacy some other way (directly from
+whoever now holds it), since this step bypasses the cryptographic
+verification everything else here relies on. Once every node has been
+through step 2, they converge to the fully-signed config from step 1 the
+normal way, over ordinary config-sync, once they reconnect — no further
+manual action needed. One implementation detail worth knowing if you're
+touching this code: only step 1 bumps the config version; step 2 leaves
+each node's version exactly as it was. If both bumped independently,
+two nodes that started at the same version could land on the same version
+again with different (signed vs. unsigned) content, and config-sync's
+plain "higher version wins" comparison has no way to break that tie — this
+was caught by this project's own integration test for the recovery path,
+not by inspection.
 
 ### On-disk persistence
 
@@ -488,6 +546,26 @@ rym-storage add-peer --data-dir DIR --peer-id ID --addr MULTIADDR
     this node, and anyone who syncs it has no way to dial back here
     after their own restart (see "Bringing up a 2-node cluster" below).
 
+rym-storage admin-rotate --data-dir DIR
+    Requires admin.key. Generates a fresh admin key, has the OLD key sign a
+    rotation proof for it, bumps + saves the config. Propagates to every
+    other node automatically via config-sync, same as add-peer — no manual
+    per-node action needed. Only works while you still hold the old key;
+    see admin-force-trust below for after it's lost or leaked.
+
+rym-storage admin-force-trust --data-dir DIR --force
+                               [--new-admin-verify-key HEX]
+    Emergency recovery when the old admin.key is gone and admin-rotate
+    isn't possible. Without --new-admin-verify-key: generates a fresh
+    admin key HERE, forces this node to trust it, self-signs (this becomes
+    the new admin machine). With --new-admin-verify-key HEX: forces THIS
+    node to trust that key without holding it (unsigned/bootstrap state,
+    like a fresh join, but keeps this node's existing peers/datasets
+    instead of wiping them). Must be run once per node either way — see
+    "Admin key rotation & recovery" for why that's inherent, not a gap.
+    --force is required and is not a formality: this bypasses normal
+    signature verification.
+
 rym-storage dataset-init --data-dir DIR --name NAME
     Generates this dataset's writer signing key locally (in DIR). Prints
     the writer-verify-key for the admin to register with add-dataset. Run
@@ -716,15 +794,23 @@ Roughly in priority order if you're picking this back up:
    even if it's not in my config yet" would remove the last bit of
    manual coordination, but the permanent-isolation failure mode this
    used to cause is gone.
-2. **No admin-key rotation support.** Changing `admin.key` currently
-   means every node needs a fresh `join` (their embedded
-   `admin_verify_key_hex` is what gates config replication). A proper
-   rotation would need a transition period where both old and new
-   signatures are accepted.
-3. **Network GetObject only tries currently-connected peers.** If the
-   object exists only on a peer you're not connected to (but is in your
-   config), it won't be found. Could extend to dial-then-try for peers
-   in `cfg.peers` that aren't yet connected.
+2. ~~**No admin-key rotation support.**~~ Fixed: `admin-rotate` (old key
+   still available — propagates automatically via a rotation proof the old
+   key signs, checked in `ClusterConfig::merge_incoming`) and
+   `admin-force-trust` (old key gone — run once per node, no
+   cryptographic way around that) — see "Admin key rotation & recovery".
+   The `join`-every-node story this item used to describe is gone; the
+   remaining per-node touch in the force-trust case is inherent to losing
+   the key, not a gap in the tooling around it.
+3. ~~**Network GetObject only tries currently-connected peers.**~~ Fixed:
+   it now also tries every other peer in the cluster config that isn't
+   connected yet, registering its address with the swarm so
+   `send_request` dials it on demand (see `candidate_peers` in main.rs) —
+   connected peers are still tried first as the fast path. Covered by an
+   integration test that specifically engineers a "known cluster member,
+   never actually connected" state (not just disconnected) to prove this
+   isn't relying on some other proactive dial happening to have already
+   connected them.
 4. ~~**No object deletion/GC.**~~ Fixed: `DELETE /v1/objects/:hash` plus
    the `gc` subcommand (or `run --gc-interval` to do it automatically) —
    see "Garbage collection". Deliberately conservative rather than
@@ -784,28 +870,41 @@ cargo test
 Runs both suites:
 
 - **Unit tests**, `#[cfg(test)] mod tests` inside the relevant source file
-  (`storage.rs`, `config.rs`, `watch.rs`, `deploy.rs`, `gc.rs`, and a
-  `safe_materialize_path_tests`/`arg_parsing_tests` module in `main.rs`) —
-  fast, in-process, no network or spawned processes. Focused on
-  correctness of pure logic and on the security-relevant properties that
-  matter most here: a tampered or wrong-key ciphertext must fail to
+  (`storage.rs`, `config.rs`, `watch.rs`, `deploy.rs`, `gc.rs`, `tls.rs`,
+  and a `safe_materialize_path_tests`/`arg_parsing_tests` module in
+  `main.rs`) — fast, in-process, no network or spawned processes. Focused
+  on correctness of pure logic and on the security-relevant properties
+  that matter most here: a tampered or wrong-key ciphertext must fail to
   decrypt, a config/manifest signed by the wrong key must fail to verify,
-  a manifest entry path must not be able to traverse outside
+  an admin-key rotation must be rejected without a valid proof from the
+  OLD key (including a replayed proof for a different key), a manifest
+  entry path must not be able to traverse outside
   `datasets-materialized/`, and GC's live-set selection must never mark a
   direct PUT or the current dataset content as reclaimable.
 - **Integration tests**, `tests/integration.rs` — spawns the actual
-  compiled `rym-storage` binary (one or two nodes, on ephemeral loopback
-  ports so tests are safe to run concurrently) and drives it exactly the
-  way an operator would: `curl` against the real HTTP API, the real CLI
-  for `init`/`join`/`add-peer`/`dataset-publish`/`gc`. Requires `curl` on
-  `PATH` (test-only — the shipped binary never uses it). Covers a
-  single-node PUT/GET/HEAD/DELETE round-trip, two-node dataset
-  replication with automatic materialization and `/v1/datasets` health
-  reporting, and — the test most worth reading if you're changing GC — a
-  full run through PUT, publish-supersede-publish, and `gc`, asserting
-  the superseded blob is gone, the current dataset blob and the direct
-  PUT both survive, and the current content is still correctly fetchable
-  afterward.
+  compiled `rym-storage` binary (one, two, or three nodes, on ephemeral
+  loopback ports so tests are safe to run concurrently) and drives it
+  exactly the way an operator would: `curl` against the real HTTP API
+  (plain and TLS), the real CLI for
+  `init`/`join`/`add-peer`/`dataset-publish`/`gc`/`admin-rotate`/
+  `admin-force-trust`. Requires `curl` on `PATH` (test-only — the shipped
+  binary never uses it). Covers a single-node PUT/GET/HEAD/DELETE
+  round-trip over both HTTP and HTTPS (including confirming an unpinned
+  client correctly refuses the self-signed cert — not just that the happy
+  path works), two-node dataset replication with automatic materialization
+  and `/v1/datasets` health reporting, GC reclaiming a superseded blob
+  while a direct PUT and the current dataset content both survive, a
+  GetObject fetching from a peer it had genuinely never connected to
+  before (engineered so the fix is actually exercised, not just plausibly
+  exercised — see the test's doc comment for how), `admin-rotate`
+  propagating to another node purely via gossip, and `admin-force-trust`
+  recovering a lost admin key without losing a node's peer list — this
+  last one caught a real bug during development (both force-trust
+  invocations bumping the config version independently could leave two
+  nodes tied at the same version with different signed/unsigned content,
+  which config-sync's version-only comparison can't break the tie on; see
+  the fix in `cmd_admin_force_trust`'s doc comment) that no amount of
+  reading the code would have surfaced as reliably as actually running it.
 
 Both suites are fast (a couple seconds total); the integration suite is
 what would catch a regression in the exact scenarios "Status" above was

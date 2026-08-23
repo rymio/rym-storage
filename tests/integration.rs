@@ -558,3 +558,368 @@ fn https_self_signed_put_get_roundtrip() {
 
     std::fs::remove_dir_all(&data_dir).ok();
 }
+
+/// The fix this test exists for: GetObject used to only ever try peers
+/// already connected at the moment the request came in. This engineers a
+/// deterministic "known cluster member, never actually connected" state —
+/// not just "was connected, then disconnected" — to prove the fetch
+/// genuinely dials on demand rather than relying on some other proactive
+/// dial happening to have already connected them.
+///
+/// How the state is engineered: node A is told about node C (via
+/// `add-peer`) and started *before* C is listening on its port, so A's own
+/// one-shot startup dial to C fails outright (connection refused) and is
+/// never retried by anything else. C, having only `join`ed (empty peer
+/// list), never dials A either. By the time C starts listening, A and C
+/// have never had a connection — exactly the case a peer that's a genuine
+/// cluster member but isn't connected *right now* represents.
+#[test]
+fn get_object_dials_a_known_but_not_yet_connected_peer() {
+    let dir_a = temp_dir("dial-around-a");
+    let dir_c = temp_dir("dial-around-c");
+    let listen_a = free_port();
+    let api_a = free_port();
+    let listen_c = free_port();
+    let api_c = free_port();
+    let token = "dial-around-token";
+
+    let init_out = run_cmd(&["init", "--data-dir", dir_a.to_str().unwrap()]);
+    assert_success("init A", &init_out);
+    let init_text = String::from_utf8_lossy(&init_out.stdout);
+    let extract = |label: &str| -> String {
+        init_text
+            .lines()
+            .find(|l| l.contains(label))
+            .and_then(|l| l.split(':').nth(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| panic!("couldn't find '{label}' in init output:\n{init_text}"))
+    };
+    let swarm_key = extract("swarm-key");
+    let object_key = extract("object-key");
+    let admin_verify_key = extract("admin-verify-key");
+
+    let join_out = run_cmd(&[
+        "join",
+        "--data-dir",
+        dir_c.to_str().unwrap(),
+        "--swarm-key",
+        &swarm_key,
+        "--object-key",
+        &object_key,
+        "--admin-verify-key",
+        &admin_verify_key,
+    ]);
+    assert_success("join C", &join_out);
+    let join_text = String::from_utf8_lossy(&join_out.stdout);
+    let c_peer_id = join_text
+        .lines()
+        .find(|l| l.contains("node peer id"))
+        .and_then(|l| l.split(':').nth(1))
+        .map(|s| s.trim().to_string())
+        .expect("C's peer id in join output");
+
+    // Register C in A's config BEFORE A starts — its address is real
+    // (127.0.0.1:listen_c), but nothing is listening there yet.
+    assert_success(
+        "add-peer",
+        &run_cmd(&[
+            "add-peer",
+            "--data-dir",
+            dir_a.to_str().unwrap(),
+            "--peer-id",
+            &c_peer_id,
+            "--addr",
+            &format!("/ip4/127.0.0.1/tcp/{listen_c}"),
+        ]),
+    );
+
+    let _node_a = spawn_run(&dir_a, listen_a, api_a, token);
+    wait_for_healthz(api_a, Duration::from_secs(10));
+    // Give A's one-shot startup dial to C a moment to fail outright
+    // (connection refused — near-instant, but a small buffer keeps this
+    // robust against scheduler jitter) before C starts listening.
+    std::thread::sleep(Duration::from_millis(500));
+
+    let _node_c = spawn_run(&dir_c, listen_c, api_c, token);
+    wait_for_healthz(api_c, Duration::from_secs(10));
+
+    // Store the object directly on C — A has never fetched from, or even
+    // connected to, C at this point.
+    let content = b"only ever stored on the peer A hasn't connected to yet";
+    let (status, body) = curl_put(api_c, token, content);
+    assert_eq!(status, 201);
+    let hash = extract_hash(&body);
+
+    // GetObject on A must now dial C on demand to find it.
+    let get_url = format!("http://127.0.0.1:{api_a}/v1/objects/{hash}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (status, body) = curl(&[&get_url, "-H", &format!("Authorization: Bearer {token}")]);
+        if status == 200 {
+            assert_eq!(body, content, "A fetched the object from C, but the content didn't match");
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("A never fetched the object from C (known-but-unconnected peer) within 15s; last status: {status}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_c).ok();
+}
+
+/// Real end-to-end proof for the other fix: a planned admin-key rotation
+/// (run as a plain CLI command against A's data-dir, independent of A's
+/// already-`run`ning process) must propagate to B automatically — both via
+/// A's own disk-reload of its rotated cluster.toml, and then via ordinary
+/// config-sync gossip to B — with no manual action needed on B at all.
+#[test]
+fn admin_rotate_propagates_to_other_nodes_automatically() {
+    let dir_a = temp_dir("rotate-a");
+    let dir_b = temp_dir("rotate-b");
+    let listen_a = free_port();
+    let api_a = free_port();
+    let listen_b = free_port();
+    let api_b = free_port();
+    let token = "rotate-test-token";
+
+    let init_out = run_cmd(&["init", "--data-dir", dir_a.to_str().unwrap()]);
+    assert_success("init A", &init_out);
+    let init_text = String::from_utf8_lossy(&init_out.stdout);
+    let extract = |label: &str| -> String {
+        init_text
+            .lines()
+            .find(|l| l.contains(label))
+            .and_then(|l| l.split(':').nth(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| panic!("couldn't find '{label}' in init output:\n{init_text}"))
+    };
+    let swarm_key = extract("swarm-key");
+    let object_key = extract("object-key");
+    let admin_verify_key_before = extract("admin-verify-key");
+
+    let join_out = run_cmd(&[
+        "join",
+        "--data-dir",
+        dir_b.to_str().unwrap(),
+        "--swarm-key",
+        &swarm_key,
+        "--object-key",
+        &object_key,
+        "--admin-verify-key",
+        &admin_verify_key_before,
+    ]);
+    assert_success("join B", &join_out);
+    let join_text = String::from_utf8_lossy(&join_out.stdout);
+    let b_peer_id = join_text
+        .lines()
+        .find(|l| l.contains("node peer id"))
+        .and_then(|l| l.split(':').nth(1))
+        .map(|s| s.trim().to_string())
+        .expect("B's peer id in join output");
+
+    assert_success(
+        "add-peer",
+        &run_cmd(&[
+            "add-peer",
+            "--data-dir",
+            dir_a.to_str().unwrap(),
+            "--peer-id",
+            &b_peer_id,
+            "--addr",
+            &format!("/ip4/127.0.0.1/tcp/{listen_b}"),
+            "--self-addr",
+            &format!("/ip4/127.0.0.1/tcp/{listen_a}"),
+        ]),
+    );
+
+    let _node_a = spawn_run(&dir_a, listen_a, api_a, token);
+    let _node_b = spawn_run(&dir_b, listen_b, api_b, token);
+    wait_for_healthz(api_a, Duration::from_secs(10));
+    wait_for_healthz(api_b, Duration::from_secs(10));
+
+    let rotate_out = run_cmd(&["admin-rotate", "--data-dir", dir_a.to_str().unwrap()]);
+    assert_success("admin-rotate", &rotate_out);
+    let rotate_text = String::from_utf8_lossy(&rotate_out.stdout);
+    let admin_verify_key_after = rotate_text
+        .lines()
+        .find(|l| l.trim_start().starts_with("new admin-verify-key"))
+        .and_then(|l| l.split(':').nth(1))
+        .map(|s| s.trim().to_string())
+        .expect("new admin-verify-key in admin-rotate output");
+    assert_ne!(admin_verify_key_after, admin_verify_key_before);
+
+    // A picks up its own rotated cluster.toml via reload_config_from_disk
+    // (the file changed out from under the running process), then B picks
+    // it up from A via ordinary config-sync gossip — check B's on-disk
+    // config, not A's, so this actually proves propagation happened.
+    let b_config_path = dir_b.join("cluster.toml");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&b_config_path) {
+            if text.contains(&admin_verify_key_after) {
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            let current = std::fs::read_to_string(&b_config_path).unwrap_or_default();
+            panic!("B never adopted the rotated admin key within 20s; B's cluster.toml:\n{current}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    // The cluster must keep working normally after rotation — add-peer
+    // signed with the NEW key should still take effect and propagate.
+    let source_check = run_cmd(&["add-peer", "--data-dir", dir_a.to_str().unwrap(), "--peer-id", "12D3KooWDummyPeerIdForRotationSanityCheck00000000000", "--addr", "/ip4/127.0.0.1/tcp/1"]);
+    assert_success("add-peer after rotation (using the new admin.key)", &source_check);
+
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+}
+
+/// The emergency recovery path — admin.key genuinely lost, no rotation
+/// proof possible. Proves the two-step `admin-force-trust` workflow: (1)
+/// on the new admin machine, generates a fresh key and self-signs, (2) on
+/// every other node, forces trust in that key WITHOUT wiping its existing
+/// peer list (the thing that made the old `join`-based recovery lossy),
+/// and (3) that node still comes up and reaches a fully-signed config once
+/// it reconnects, purely by preserving its peer list through the recovery.
+#[test]
+fn admin_force_trust_recovers_without_losing_peer_list() {
+    let dir_a = temp_dir("force-trust-a");
+    let dir_b = temp_dir("force-trust-b");
+    let listen_a = free_port();
+    let api_a = free_port();
+    let listen_b = free_port();
+    let api_b = free_port();
+    let token = "force-trust-token";
+
+    let init_out = run_cmd(&["init", "--data-dir", dir_a.to_str().unwrap()]);
+    assert_success("init A", &init_out);
+    let init_text = String::from_utf8_lossy(&init_out.stdout);
+    let extract = |label: &str| -> String {
+        init_text
+            .lines()
+            .find(|l| l.contains(label))
+            .and_then(|l| l.split(':').nth(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| panic!("couldn't find '{label}' in init output:\n{init_text}"))
+    };
+    let swarm_key = extract("swarm-key");
+    let object_key = extract("object-key");
+    let admin_verify_key_before = extract("admin-verify-key");
+
+    let join_out = run_cmd(&[
+        "join",
+        "--data-dir",
+        dir_b.to_str().unwrap(),
+        "--swarm-key",
+        &swarm_key,
+        "--object-key",
+        &object_key,
+        "--admin-verify-key",
+        &admin_verify_key_before,
+    ]);
+    assert_success("join B", &join_out);
+    let join_text = String::from_utf8_lossy(&join_out.stdout);
+    let b_peer_id = join_text
+        .lines()
+        .find(|l| l.contains("node peer id"))
+        .and_then(|l| l.split(':').nth(1))
+        .map(|s| s.trim().to_string())
+        .expect("B's peer id in join output");
+
+    assert_success(
+        "add-peer",
+        &run_cmd(&[
+            "add-peer",
+            "--data-dir",
+            dir_a.to_str().unwrap(),
+            "--peer-id",
+            &b_peer_id,
+            "--addr",
+            &format!("/ip4/127.0.0.1/tcp/{listen_b}"),
+            "--self-addr",
+            &format!("/ip4/127.0.0.1/tcp/{listen_a}"),
+        ]),
+    );
+    // Bring both up once so B actually syncs a non-empty peer list from A
+    // — otherwise this test wouldn't distinguish "preserved" from "started
+    // empty and stayed empty" (B's own cluster.toml never gets A's peer
+    // entries just from `add-peer` targeting A; that only happens once B
+    // has synced with A at least once).
+    {
+        let node_a = spawn_run(&dir_a, listen_a, api_a, token);
+        let node_b = spawn_run(&dir_b, listen_b, api_b, token);
+        wait_for_healthz(api_a, Duration::from_secs(20));
+        wait_for_healthz(api_b, Duration::from_secs(20));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let text = std::fs::read_to_string(dir_b.join("cluster.toml")).unwrap_or_default();
+            if text.contains("peer_id") {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("B never synced a peer list from A within 15s; B's cluster.toml:\n{text}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        drop(node_a);
+        drop(node_b);
+        std::thread::sleep(Duration::from_millis(300)); // let ports free up before restarting below
+    }
+    let b_config_before = std::fs::read_to_string(dir_b.join("cluster.toml")).unwrap();
+    assert!(b_config_before.contains("peer_id"), "precondition: B must have a non-empty peer list before recovery");
+
+    // Simulate the old admin key being genuinely gone.
+    std::fs::remove_file(dir_a.join("admin.key")).unwrap();
+
+    let force_a = run_cmd(&["admin-force-trust", "--data-dir", dir_a.to_str().unwrap(), "--force"]);
+    assert_success("admin-force-trust on A (new admin machine)", &force_a);
+    let force_a_text = String::from_utf8_lossy(&force_a.stdout);
+    let new_key_hex = force_a_text
+        .lines()
+        .find(|l| l.starts_with("Forced admin key to"))
+        .and_then(|l| l.split_whitespace().nth(4))
+        .map(|s| s.to_string())
+        .expect("new admin key hex in admin-force-trust output");
+    assert_ne!(new_key_hex, admin_verify_key_before);
+
+    assert_success(
+        "admin-force-trust on B (trust only)",
+        &run_cmd(&["admin-force-trust", "--data-dir", dir_b.to_str().unwrap(), "--new-admin-verify-key", &new_key_hex, "--force"]),
+    );
+
+    // The whole point: B's peer list (and swarm/object keys) must survive
+    // this, unlike the old join-based recovery which wiped peers to empty.
+    let b_config_after = std::fs::read_to_string(dir_b.join("cluster.toml")).unwrap();
+    assert!(b_config_after.contains(&swarm_key), "B's swarm key must be preserved through force-trust");
+    assert!(
+        b_config_after.contains("peer_id"),
+        "B's peer list must survive force-trust (unlike join, which resets it to empty); config:\n{b_config_after}"
+    );
+    assert_ne!(b_config_before, b_config_after, "config should have actually changed (new admin key, bumped version)");
+
+    // The cluster must still actually work after recovery: start both and
+    // confirm B reaches a fully-signed config once it reconnects to A.
+    let _node_a = spawn_run(&dir_a, listen_a, api_a, token);
+    let _node_b = spawn_run(&dir_b, listen_b, api_b, token);
+    wait_for_healthz(api_a, Duration::from_secs(20));
+    wait_for_healthz(api_b, Duration::from_secs(20));
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let text = std::fs::read_to_string(dir_b.join("cluster.toml")).unwrap_or_default();
+        if text.contains("signature_hex = \"") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!("B never reached a fully-signed config after recovery within 20s; B's cluster.toml:\n{text}");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+}
