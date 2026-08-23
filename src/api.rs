@@ -9,6 +9,8 @@
 //!   POST   /v1/objects            body: raw bytes  -> { hash }
 //!   GET    /v1/objects/:hash                        -> raw bytes
 //!   HEAD   /v1/objects/:hash                         -> 200/404, local-only check
+//!   GET    /v1/datasets                              -> [DatasetStatus] for every known dataset
+//!   GET    /v1/datasets/:name                        -> DatasetStatus, sync/materialization health
 //!   GET    /healthz                                  -> 200 OK
 //!
 //! Auth: a single bearer token (see `ApiConfig::token`) checked on every
@@ -79,6 +81,44 @@ pub enum ApiCommand {
         hash: [u8; 32],
         reply: oneshot::Sender<bool>,
     },
+    /// Sync-health snapshot for one dataset (`Some(name)`) or every dataset
+    /// this node knows about (`None`) — see "Dataset materialization" in
+    /// main.rs and the README. Empty vec if `name` doesn't match anything
+    /// known.
+    DatasetStatus {
+        name: Option<String>,
+        reply: oneshot::Sender<Vec<DatasetStatus>>,
+    },
+}
+
+/// One dataset's replication/materialization health, as reported by
+/// `GET /v1/datasets` and `GET /v1/datasets/:name`.
+#[derive(Serialize)]
+pub struct DatasetStatus {
+    pub name: String,
+    /// Version of the manifest this node currently holds — from gossip, or
+    /// its own `dataset-publish`/`dataset-watch`.
+    pub version: u64,
+    /// True once every entry in `version`'s manifest has been fetched (if
+    /// needed) and written to `datasets-materialized/<name>/` — i.e. this
+    /// node's on-disk replica is fully caught up with what it knows the
+    /// dataset should contain. False while a materialization is still in
+    /// flight (fetching from peers) or has failed for some entry.
+    pub fully_materialized: bool,
+    pub materialized_entries: usize,
+    pub total_entries: usize,
+    pub entries: Vec<DatasetEntryStatus>,
+}
+
+#[derive(Serialize)]
+pub struct DatasetEntryStatus {
+    pub path: String,
+    pub size: u64,
+    pub hash: String,
+    /// Whether *this* entry (this exact path+hash, not just "some version
+    /// of this path") has been written to
+    /// `datasets-materialized/<name>/<path>`.
+    pub materialized: bool,
 }
 
 #[derive(Clone)]
@@ -340,11 +380,56 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+async fn list_datasets(State(state): State<ApiState>, headers: HeaderMap) -> impl IntoResponse {
+    if !check_auth(&headers, &state.token) {
+        return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
+    }
+    let (reply, rx) = oneshot::channel();
+    if state
+        .cmd_tx
+        .send(ApiCommand::DatasetStatus { name: None, reply })
+        .await
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
+    }
+    match rx.await {
+        Ok(statuses) => (StatusCode::OK, Json(statuses)).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
+    }
+}
+
+async fn dataset_status(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if !check_auth(&headers, &state.token) {
+        return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
+    }
+    let (reply, rx) = oneshot::channel();
+    if state
+        .cmd_tx
+        .send(ApiCommand::DatasetStatus { name: Some(name.clone()), reply })
+        .await
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
+    }
+    match rx.await {
+        Ok(mut statuses) if !statuses.is_empty() => (StatusCode::OK, Json(statuses.remove(0))).into_response(),
+        Ok(_) => err(StatusCode::NOT_FOUND, format!("dataset '{name}' not known to this node")).into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
+    }
+}
+
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/objects", post(put_object))
         .route("/v1/objects/:hash", get(get_object).head(head_object))
+        .route("/v1/datasets", get(list_datasets))
+        .route("/v1/datasets/:name", get(dataset_status))
         // No size cap on objects stored through this API (see PutObject) —
         // axum defaults to 2MiB otherwise, which would silently 413 anything
         // bigger before it ever reaches put_object.

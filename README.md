@@ -23,11 +23,23 @@ to end, repeatedly, on localhost:
   a third node added after the fact picking up the full peer list —
   including peers it was never directly told about — purely by cascading
   through config-sync.
-- **Dataset replication (phase 1 — see "Dataset replication" below)**:
-  `dataset-init` → `add-dataset` → `dataset-publish` → gossip adoption on
-  a second node, a version bump propagating without restarting either
-  side, and a tampered/forged manifest being rejected rather than
-  silently accepted.
+- **Dataset replication and HA materialization (see "Dataset replication"
+  below)**: `dataset-init` → `add-dataset` → `dataset-watch` against a live
+  SQLite database mutated concurrently with real writes — a plain-file
+  target correctly held back for the full `--quiet-period` under rapid
+  churn while a `--sqlite-file` target published on the very next tick
+  regardless (`VACUUM INTO`'s job) — gossip adoption on a second node with
+  *no GET ever issued against it*, that node proactively fetching and
+  writing a byte-identical, directly-`sqlite3`-queryable replica to
+  `datasets-materialized/`, `GET /v1/datasets` correctly reporting
+  materialization health end to end, a file dropped from a later manifest
+  version pruned from disk rather than left stale, a path-traversal
+  attempt in a manifest entry (`../../../../tmp/escaped.txt`) rejected by
+  the materializer and surfaced as `materialized: false` in the status
+  endpoint rather than silently written outside the target directory, and
+  — the actual HA scenario this exists for — the origin node killed
+  outright with the standby left holding a complete, current, independently
+  queryable copy of the database.
 
 That process caught, and this codebase now has fixes for, real bugs
 rather than just untested paths — most notably `libp2p::swarm::Config`
@@ -39,14 +51,16 @@ material, non-atomic config writes, a running node having no way to
 notice `add-peer`/`dataset-publish` run against its own data-dir, a
 10MiB-per-blob hard limit in the vendored libp2p request-response codec
 that made cross-node sync of anything backup-sized outright impossible
-(fixed by chunking — see "Object chunking & streaming"), and every stage
+(fixed by chunking — see "Object chunking & streaming"), every stage
 of PUT/GET holding a full copy of the object in memory (fixed by
-streaming both directions — same section).
+streaming both directions — same section), and dataset manifests only
+ever propagating as metadata with no automatic mechanism to keep either
+their source files or their on-disk replicas current (fixed by
+`dataset-watch` and the materializer — see "Dataset replication").
 
 Not yet exercised: a real multi-machine deployment (only localhost so
-far), admin-key rotation, and object deletion/GC (not implemented — see
-Known limitations). Dataset replication phase 1 has no filesystem watcher
-and no proactive materializer yet — see "Dataset replication."
+far), admin-key rotation, and object/blob deletion (not implemented — see
+Known limitations).
 
 ## Design goals (why it looks like this)
 
@@ -121,7 +135,8 @@ needs to reason about concurrent mutation of cluster state.
 | `fsutil.rs` | Atomic, owner-only-permission file writes — used for every file under a data-dir that carries key material or signed state |
 | `protocol.rs` | Wire message types for the three request-response protocols |
 | `storage.rs` | `BlobStore` (content-addressed local disk storage), encrypt/decrypt helpers, and the chunking envelope (see "Object chunking & streaming") |
-| `api.rs` | HTTP API: routes, auth, streaming PUT/GET, translating HTTP calls into `ApiCommand`s |
+| `api.rs` | HTTP API: routes, auth, streaming PUT/GET, dataset status, translating HTTP calls into `ApiCommand`s |
+| `watch.rs` | `dataset-watch`: directory walking + ignore rules, SQLite `VACUUM INTO` snapshotting, poll/debounce scheduling, shared with `dataset-publish` via `publish_dataset_version` |
 
 ## Network ports
 
@@ -269,12 +284,12 @@ cross-node object left the receiving node's RSS at ~14MB.
 
 ## Dataset replication
 
-**Phase 1 of a larger design — see the module docs at the top of
-`dataset.rs`.** This layers a named, mutable, replicated pointer on top of
-the otherwise-immutable content-addressed blob store, for things like
-sigs.au's database files that need to exist as a durable, current copy on
-every node, not just be fetchable-on-demand from wherever they were
-originally written.
+Layers a named, mutable, replicated pointer on top of the otherwise-immutable
+content-addressed blob store, for things like sigs.au's database files that
+need to exist as a durable, *current*, locally-readable copy on every node —
+the actual mechanism behind using this as a files replica for HA: every node
+that runs it ends up with its own up-to-date copy of the data, ready to serve
+from immediately, not just fetchable on demand if asked.
 
 - A **dataset** is admin-authorized, like a peer: `add-dataset` registers
   a `{name, writer_verify_key_hex}` pair into `ClusterConfig.datasets`,
@@ -290,22 +305,76 @@ originally written.
   run against a node's own already-`run`ning data-dir is picked up within
   ~5s, no restart needed, same as `add-peer` is (see "On-disk persistence"
   above).
-- **What phase 1 does NOT do yet**: no filesystem watcher (`dataset-publish`
-  is manual/scripted for now), and no *proactive* materializer — a node
-  that adopts a newer manifest verifies and persists the manifest itself,
-  but doesn't automatically fetch the blobs it references or write them
-  out to a local file path just because it adopted the manifest. The blobs
-  are fetchable cross-node via the existing blob protocol/`GET` endpoint
-  (same peer-fallback and chunking logic as any other object — see "Object
-  chunking & streaming" — and now cached to local disk the first time
-  they're fetched), but that only happens on demand, in response to an
-  actual `GET`; adopting a manifest alone doesn't trigger it. Next up: a
-  poll-and-debounce watcher (deliberately not the `notify` crate — see
-  module docs for why) producing SQLite-consistent snapshots via
-  `VACUUM INTO`, then a materializer that proactively fetches-and-writes on
-  manifest adoption rather than waiting for a GET, then retention/GC (the
-  blob store has no delete yet, so every published version's blobs
-  accumulate forever until that lands).
+- **`dataset-watch`** is what actually keeps a manifest current without a
+  human running `dataset-publish` by hand every time a source file changes
+  — see "Automatic republishing (dataset-watch)" below.
+- **Materialization** is automatic and proactive: whenever a node adopts a
+  newer manifest for a dataset — via gossip, its own out-of-band reload, or
+  at startup for whatever it already knows — it fetches (from peers, if
+  needed; chunked and cached the same way any other object is, see "Object
+  chunking & streaming") and writes every entry out to
+  `--data-dir/datasets-materialized/<name>/<path>`, atomically and
+  owner-only (`0600`), *without waiting to be asked via GET*. A file
+  dropped from a later manifest version is pruned from disk, not left
+  behind stale. This is what makes a node usable as a live HA standby: by
+  the time you'd fail over to it, it already has the data, rather than
+  needing to fetch it at the moment you need it.
+- **Sync health is queryable**, not just inferred from logs — see
+  `GET /v1/datasets` / `GET /v1/datasets/:name` in the HTTP API reference.
+  `fully_materialized: false` on a node means its on-disk replica hasn't
+  caught up with what it knows the dataset should currently contain (a
+  fetch still in flight, or failing — check the entry list and node logs).
+
+### Automatic republishing (`dataset-watch`)
+
+`dataset-publish` is one-shot — `dataset-watch` polls one or more local
+files/directories and runs the equivalent of `dataset-publish` automatically
+whenever they change, which is what you actually want for something like a
+live, growing database file:
+
+```bash
+rym-storage dataset-watch --data-dir ./node-a --name sigsau-db \
+    --sqlite-file /var/lib/sigsau/sigsau.db:sigsau.db \
+    --interval 5 --quiet-period 10
+```
+
+Poll-based (mtime+size on `--interval`), not an OS file-change-notification
+crate (`notify`) — behaves identically across platforms, keeps working over
+network filesystems where inotify/FSEvents/ReadDirectoryChangesW are
+unreliable, and stays auditable. The tradeoff is reaction time bounded by
+`--interval` rather than immediate.
+
+Three kinds of target, all repeatable and combinable in one invocation:
+
+- **`--file LOCAL:REL`** — a plain file. Published once it's stopped
+  changing for `--quiet-period` — the best available consistency signal
+  without knowing the file's format, but not a hard guarantee (a writer
+  could pause mid-record).
+- **`--sqlite-file LOCAL:REL`** — a SQLite database. Snapshotted via
+  `sqlite3 <path> "VACUUM INTO '<tmp>';"` before publishing, which SQLite
+  documents as safe against concurrent writers (it runs inside its own read
+  transaction) — so unlike a plain file, this **doesn't wait for
+  quiet-period at all**, reacting on the next `--interval` tick instead.
+  This is the scenario the tool exists for: a live, growing database that
+  must never be replicated mid-write, and shouldn't have to go quiet first.
+  Requires the `sqlite3` CLI on `PATH` — the only optional runtime
+  dependency this project has (see "Building").
+- **`--dir LOCAL:REL_PREFIX`** — a whole directory, walked recursively.
+  Skips `.git`, `node_modules`, `target`, `__pycache__`, `.venv`, `venv`,
+  `dist`, `build` by default, plus anything matching a `--ignore PATTERN`
+  (an exact name, `*suffix`, `prefix*`, or `*substring*` glob — no
+  external glob crate). Files re-discovered fresh on every publish, so
+  adding/removing a file from the directory is reflected automatically.
+  A `.db`/`.sqlite`/`.sqlite3` file found this way gets the same
+  `VACUUM INTO` treatment as an explicit `--sqlite-file`, automatically.
+
+Every publish still names every file in the dataset (full replacement, not
+a diff — same as `dataset-publish`), so a mixed dataset (say, a database
+plus a few plain config files) is published as one internally-consistent
+version, not piecemeal — the debounce logic waits for every *non-SQLite*
+target to be quiet before publishing, but doesn't make SQLite entries wait
+on that, so a dataset made entirely of `--sqlite-file`/auto-detected
+targets reacts on every tick a change is seen, no debounce delay at all.
 
 ## CLI reference
 
@@ -346,6 +415,14 @@ rym-storage dataset-publish --data-dir DIR --name NAME
     already be registered (add-dataset, synced here). Encrypts+stores each
     file, signs a new manifest version naming ALL of them (full
     replacement, not a diff), saves it locally.
+
+rym-storage dataset-watch --data-dir DIR --name NAME
+    [--file LOCAL:REL ...] [--sqlite-file LOCAL:REL ...] [--dir LOCAL:REL ...]
+    [--ignore PATTERN ...] [--interval SECS=5] [--quiet-period SECS=10]
+    Runs dataset-publish automatically whenever the given files/directories
+    change, instead of you running it by hand — see "Automatic republishing"
+    above for the full contract (SQLite VACUUM INTO handling, directory
+    ignore rules, debounce behavior).
 
 rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]
                  [--api-listen 127.0.0.1:8787] [--api-token TOKEN]
@@ -427,6 +504,28 @@ Local-only existence check, no network fan-out.
 → 404 not present locally (may still exist on a peer — use GET to find out)
 ```
 
+### `GET /v1/datasets`
+Sync/materialization health for every dataset this node knows about — see
+"Dataset replication". `200` always (empty array if none registered).
+```json
+[{
+  "name": "sigsau-db",
+  "version": 3,
+  "fully_materialized": true,
+  "materialized_entries": 1,
+  "total_entries": 1,
+  "entries": [{"path": "sigsau.db", "size": 8192, "hash": "<64 hex chars>", "materialized": true}]
+}]
+```
+
+### `GET /v1/datasets/:name`
+Same shape as one element of the list above, for one dataset by name.
+```
+→ 200 <DatasetStatus JSON>
+→ 401 missing/bad token
+→ 404 dataset not known to this node
+```
+
 ### `GET /healthz`
 No auth required. `200 ok`.
 
@@ -470,16 +569,36 @@ Roughly in priority order if you're picking this back up:
    signature scheme cross-language without switching to something
    explicitly canonical (e.g. a fixed manual byte layout or CBOR with a
    deterministic-encoding library).
-7. **Dataset replication (see "Dataset replication" above) is phase 1
-   only** — no filesystem watcher, no materializer (adopted manifests
-   aren't fetched-and-written to a local file path yet), no retention/GC
-   for old dataset versions.
+7. **Materialization retries are event-driven, not scheduled.** If a
+   dataset entry can't be fetched from any currently-connected peer (all
+   offline, or none of them have that chunk yet), materialization for that
+   entry just stops — it's retried the next time *something* triggers
+   materialization again for that dataset (a newer manifest version, a
+   reconnect-triggered gossip cycle, or a restart), not on a fixed timer.
+   `GET /v1/datasets/:name` will keep showing `fully_materialized: false`
+   for that entry in the meantime, so it's visible, just not
+   self-healing on its own schedule. A dedicated retry-with-backoff loop
+   would close this.
+8. **No retention/GC for old dataset *blob* versions.** Materialization
+   itself stays in sync with the current manifest (a file dropped from a
+   later publish is pruned from `datasets-materialized/`, not left
+   behind — see "Dataset replication"), but the underlying blobs from
+   every past version remain in the content-addressed store forever, on
+   every node that ever fetched them (see #4 above) — this is the same
+   "no GC" gap, just also reachable via datasets now, not only direct PUTs.
 
 ## Building
 
 Needs a reasonably current Rust toolchain (developed against `libp2p` 0.53
 + current `axum` 0.7 — anything from the last ~18 months should be fine).
-No unusual system dependencies. `cargo build`, `cargo run -- <subcommand>`.
+No unusual *build*-time dependencies. `cargo build`, `cargo run -- <subcommand>`.
+
+One optional *runtime* dependency: `dataset-watch --sqlite-file` (and
+auto-detected `.db`/`.sqlite`/`.sqlite3` files under `--dir`) shells out to
+the `sqlite3` CLI for `VACUUM INTO` snapshotting — needs it on `PATH` on
+whichever node runs `dataset-watch` against a SQLite database. Nothing else
+in this project touches it; `run`, `dataset-publish`, and plain-file
+`dataset-watch` targets have no dependency on it at all.
 
 If you're building on something with an old rustc (pre-2025) you may hit
 a wall of `edition2024`/MSRV errors from transitive dependencies picking

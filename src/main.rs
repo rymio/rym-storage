@@ -5,6 +5,7 @@ mod fsutil;
 mod identity;
 mod protocol;
 mod storage;
+mod watch;
 
 use crate::api::{ApiCommand, ApiState, GetObjectHandle};
 use anyhow::{anyhow, Context, Result};
@@ -33,6 +34,19 @@ const BLOB_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/blob/1.0
 const CONFIG_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/config-sync/1.0.0");
 const DATASET_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/dataset-sync/1.0.0");
 
+/// `materialized[dataset_name][entry_path] = hash` — tracks which exact
+/// (path, hash) pairs have actually been written to
+/// `datasets-materialized/`, so the `/v1/datasets` status endpoint can
+/// answer "is this node's replica of dataset X caught up with what its
+/// current manifest says it should contain" by comparing this against the
+/// live in-memory manifest, rather than tracking per-version progress
+/// counters (which a newer manifest superseding an in-flight one would
+/// otherwise complicate). Written from the materializer's spawned
+/// completion tasks (see `finish_get`), read from `handle_api_command`'s
+/// `DatasetStatus` — both off the main loop's own borrow of state, hence
+/// the `Mutex` despite everything else here being single-writer.
+type MaterializedIndex = std::sync::Arc<std::sync::Mutex<HashMap<String, HashMap<String, [u8; 32]>>>>;
+
 #[derive(NetworkBehaviour)]
 struct RymBehaviour {
     identify: identify::Behaviour,
@@ -41,17 +55,23 @@ struct RymBehaviour {
     dataset_sync: request_response::cbor::Behaviour<DatasetSyncRequest, DatasetSyncResponse>,
 }
 
-struct Paths {
-    root: PathBuf,
+pub(crate) struct Paths {
+    pub(crate) root: PathBuf,
     node_key: PathBuf,
     admin_key: PathBuf,
-    config: PathBuf,
+    pub(crate) config: PathBuf,
     blobs_dir: PathBuf,
     /// Where the HTTP API spools an incoming PUT body while it streams in,
     /// before the node loop reads it back to encrypt+store (see api.rs).
     /// Same filesystem as `blobs_dir` so nothing needs a cross-filesystem
     /// copy.
     tmp_uploads_dir: PathBuf,
+    /// Where materialized dataset files (see "Object chunking & streaming"
+    /// / the materializer in this file) are written — a real, readable
+    /// copy of each dataset's current content on every node that runs it,
+    /// kept up to date as newer manifests are adopted, not just fetchable
+    /// on demand.
+    materialized_dir: PathBuf,
 }
 
 impl Paths {
@@ -63,20 +83,28 @@ impl Paths {
             config: root.join("cluster.toml"),
             blobs_dir: root.join("blobs"),
             tmp_uploads_dir: root.join("tmp-uploads"),
+            materialized_dir: root.join("datasets-materialized"),
             root,
         }
     }
 
-    fn dataset_dir(&self, name: &str) -> PathBuf {
+    pub(crate) fn dataset_dir(&self, name: &str) -> PathBuf {
         self.root.join("datasets").join(name)
     }
 
-    fn dataset_manifest_path(&self, name: &str) -> PathBuf {
+    pub(crate) fn dataset_manifest_path(&self, name: &str) -> PathBuf {
         self.dataset_dir(name).join("manifest.toml")
     }
 
-    fn dataset_writer_key_path(&self, name: &str) -> PathBuf {
+    pub(crate) fn dataset_writer_key_path(&self, name: &str) -> PathBuf {
         self.dataset_dir(name).join("writer.key")
+    }
+
+    /// Where one dataset's materialized files live: `materialized_dir/name/`.
+    /// Entry paths are joined under this after being checked for
+    /// traversal — see `safe_materialize_path`.
+    fn dataset_materialized_dir(&self, name: &str) -> PathBuf {
+        self.materialized_dir.join(name)
     }
 }
 
@@ -113,6 +141,16 @@ fn print_usage() {
          new manifest version naming ALL of them (full replacement, not a diff), saves\n      \
          it locally. A `run`ning node on this data-dir picks it up within ~5s; other\n      \
          nodes get it via dataset-sync once they resync with this one.\n\n  \
+         rym-storage dataset-watch --data-dir DIR --name NAME\n      \
+         [--file LOCAL:REL ...] [--sqlite-file LOCAL:REL ...] [--dir LOCAL:REL ...]\n      \
+         [--ignore PATTERN ...] [--interval SECS=5] [--quiet-period SECS=10]\n      \
+         Polls the given files/directories and runs dataset-publish automatically\n      \
+         whenever they change, instead of you running it by hand. --sqlite-file (and\n      \
+         any .db/.sqlite/.sqlite3 found under --dir) is snapshotted via `sqlite3 ...\n      \
+         VACUUM INTO` before publishing, safe against a database being written to\n      \
+         concurrently; plain files are published once they've stopped changing for\n      \
+         --quiet-period. --dir walks recursively, skipping .git/node_modules/target/\n      \
+         __pycache__/.venv/venv/dist/build plus anything matching --ignore.\n\n  \
          rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]\n      \
          [--api-listen 127.0.0.1:8787] [--api-token TOKEN]\n      \
          Start the node: listen, dial every peer in the config, serve blobs and\n      \
@@ -135,13 +173,14 @@ async fn main() -> Result<()> {
         "dataset-init" => cmd_dataset_init(&args)?,
         "add-dataset" => cmd_add_dataset(&args)?,
         "dataset-publish" => cmd_dataset_publish(&args)?,
+        "dataset-watch" => watch::cmd_dataset_watch(&args).await?,
         "run" => cmd_run(&args).await?,
         _ => print_usage(),
     }
     Ok(())
 }
 
-fn arg_value(args: &[String], flag: &str, default: Option<&str>) -> Result<String> {
+pub(crate) fn arg_value(args: &[String], flag: &str, default: Option<&str>) -> Result<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
@@ -153,7 +192,7 @@ fn arg_value(args: &[String], flag: &str, default: Option<&str>) -> Result<Strin
 /// Like `arg_value`, but collects every occurrence of a repeatable flag
 /// instead of just the first — used by `dataset-publish --file` (one per
 /// file in the dataset).
-fn arg_values(args: &[String], flag: &str) -> Vec<String> {
+pub(crate) fn arg_values(args: &[String], flag: &str) -> Vec<String> {
     args.iter()
         .zip(args.iter().skip(1))
         .filter(|(a, _)| a.as_str() == flag)
@@ -375,41 +414,21 @@ fn cmd_dataset_publish(args: &[String]) -> Result<()> {
     if file_specs.is_empty() {
         return Err(anyhow!("at least one --file LOCAL_PATH:REL_PATH is required"));
     }
-
-    let blob_store = storage::BlobStore::new(&paths.blobs_dir)?;
-    let mut entries = Vec::with_capacity(file_specs.len());
+    let mut files = Vec::with_capacity(file_specs.len());
     for spec in &file_specs {
         let (local_path, rel_path) = spec
             .split_once(':')
             .ok_or_else(|| anyhow!("--file must be LOCAL_PATH:REL_PATH, got '{spec}'"))?;
-        let metadata = std::fs::metadata(local_path).with_context(|| format!("reading metadata for {local_path}"))?;
-        let size = metadata.len();
-        let mtime_unix = metadata
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        // Reads and encrypts local_path in CHUNK_SIZE pieces rather than
-        // loading it into memory whole first — a multi-gigabyte backup file
-        // shouldn't need multiple gigabytes of free RAM just to publish.
-        let hash = storage::seal_and_store(&blob_store, &object_key, std::path::Path::new(local_path), size)
-            .with_context(|| format!("sealing {local_path}"))?;
-        entries.push(dataset::ManifestEntry {
-            path: rel_path.to_string(),
-            hash,
-            size,
-            mtime_unix,
-        });
+        files.push((std::path::PathBuf::from(local_path), rel_path.to_string()));
     }
 
+    let blob_store = storage::BlobStore::new(&paths.blobs_dir)?;
     let manifest_path = paths.dataset_manifest_path(&name);
-    let mut manifest =
-        DatasetManifest::load(&manifest_path).unwrap_or_else(|_| DatasetManifest::new(name.clone()));
-    manifest.version += 1;
-    manifest.entries = entries;
-    manifest.sign(&writer_key);
-    manifest.save(&manifest_path)?;
+    // Reads and encrypts each file in CHUNK_SIZE pieces rather than loading
+    // it into memory whole first — a multi-gigabyte backup file shouldn't
+    // need multiple gigabytes of free RAM just to publish. Same logic
+    // `dataset-watch` uses for its automatic publishes.
+    let manifest = watch::publish_dataset_version(&blob_store, &object_key, &writer_key, &manifest_path, &name, &files)?;
 
     println!(
         "Published dataset '{name}' version {} ({} file(s))",
@@ -558,6 +577,25 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     // we don't special-case here — the HTTP caller will just see a
     // timeout-shaped None if you add one; see README caveats).
     let mut pending_gets: HashMap<OutboundRequestId, PendingGet> = HashMap::new();
+    // See MaterializedIndex's doc comment — tracks which (dataset, path,
+    // hash) triples have actually been written to datasets-materialized/,
+    // for the /v1/datasets status endpoint.
+    let materialized_index: MaterializedIndex = Default::default();
+
+    // Materialize whatever datasets this node already knows about as of
+    // startup — covers both a node that's been offline and comes back to
+    // find its materialized copy stale or missing, and one running for the
+    // first time against a data-dir that already has synced manifests but
+    // never had a chance to write their content out to
+    // datasets-materialized/ (e.g. the directory was cleared by hand).
+    match cfg.object_key() {
+        Ok(object_key) => {
+            for manifest in manifests.values() {
+                materialize_dataset(&mut swarm, &blob_store, object_key, &paths, manifest, &materialized_index, &mut pending_gets);
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "bad object key — can't materialize datasets at startup"),
+    }
 
     let mut sync_tick = tokio::time::interval(Duration::from_secs(30));
     // add-peer writes cluster.toml straight to disk and never talks to a
@@ -571,11 +609,11 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     loop {
         tokio::select! {
             event = swarm.select_next_some() => {
-                handle_event(&mut swarm, event, &mut cfg, &paths, &blob_store, &mut pending_gets, &mut manifests)?;
+                handle_event(&mut swarm, event, &mut cfg, &paths, &blob_store, &materialized_index, &mut pending_gets, &mut manifests)?;
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(cmd) => handle_api_command(&mut swarm, cmd, &cfg, &blob_store, &mut pending_gets)?,
+                    Some(cmd) => handle_api_command(&mut swarm, cmd, &cfg, &blob_store, &manifests, &materialized_index, &mut pending_gets)?,
                     None => { /* all senders dropped; keep running the swarm anyway */ }
                 }
             }
@@ -613,12 +651,21 @@ async fn cmd_run(args: &[String]) -> Result<()> {
                     let prev = manifest_mtimes.get(&d.name).copied().unwrap_or(None);
                     if current != prev {
                         manifest_mtimes.insert(d.name.clone(), current);
-                        reload_dataset_manifest_from_disk(
-                            &d.name,
-                            &d.writer_verify_key_hex,
-                            &manifest_path,
-                            &mut manifests,
-                        );
+                        match cfg.object_key() {
+                            Ok(object_key) => reload_dataset_manifest_from_disk(
+                                &mut swarm,
+                                &blob_store,
+                                object_key,
+                                &paths,
+                                &d.name,
+                                &d.writer_verify_key_hex,
+                                &manifest_path,
+                                &mut manifests,
+                                &materialized_index,
+                                &mut pending_gets,
+                            ),
+                            Err(e) => tracing::warn!(error = %e, "bad object key — can't reload/materialize datasets"),
+                        }
                     }
                 }
             }
@@ -669,10 +716,16 @@ fn reload_config_from_disk(swarm: &mut Swarm<RymBehaviour>, cfg: &mut ClusterCon
 /// which otherwise has no way to reach the running process (it isn't a
 /// peer of itself, so it never receives its own edit via dataset-sync).
 fn reload_dataset_manifest_from_disk(
+    swarm: &mut Swarm<RymBehaviour>,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
+    object_key: [u8; 32],
+    paths: &Paths,
     name: &str,
     writer_verify_key_hex: &str,
     manifest_path: &std::path::Path,
     manifests: &mut HashMap<String, DatasetManifest>,
+    materialized_index: &MaterializedIndex,
+    pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) {
     let loaded = match DatasetManifest::load(manifest_path) {
         Ok(loaded) => loaded,
@@ -687,9 +740,132 @@ fn reload_dataset_manifest_from_disk(
     match entry.merge_incoming(loaded, writer_verify_key_hex) {
         Ok(true) => {
             tracing::info!(dataset = %name, new_version = entry.version, "picked up dataset manifest change from disk");
+            materialize_dataset(swarm, blob_store, object_key, paths, entry, materialized_index, pending_gets);
         }
         Ok(false) => {}
         Err(e) => tracing::warn!(dataset = %name, error = %e, "dataset manifest on disk didn't verify — ignoring"),
+    }
+}
+
+/// Where `entry.path` from a dataset manifest ends up on disk under a
+/// node's materialized-files directory for that dataset. Manifest entries
+/// are only ever accepted from a signed manifest (see
+/// `DatasetManifest::verify`), so this isn't guarding against a hostile
+/// writer key so much as it's the same defense-in-depth this codebase
+/// applies everywhere else a path gets built from a string that didn't
+/// originate as a literal in this process (see the HTTP API's hash
+/// parsing) — refuses anything that could escape `base`: an absolute path,
+/// or any `..`/`.`/root component.
+fn safe_materialize_path(base: &std::path::Path, rel_path: &str) -> Result<PathBuf> {
+    let rel = std::path::Path::new(rel_path);
+    if rel.as_os_str().is_empty() {
+        return Err(anyhow!("empty path"));
+    }
+    for component in rel.components() {
+        match component {
+            std::path::Component::Normal(_) => {}
+            other => return Err(anyhow!("disallowed path component {other:?}")),
+        }
+    }
+    Ok(base.join(rel))
+}
+
+/// Kick off materialization of every entry in `manifest`: ensure each is
+/// fully present in local storage (fetching from connected peers if
+/// needed, caching as it arrives — the exact same machinery an HTTP
+/// GetObject uses, see `start_get`) and, once it is, write it out to
+/// `datasets-materialized/<name>/<entry.path>`, atomically. Called
+/// whenever this node adopts a newer manifest for a dataset — via gossip,
+/// its own out-of-band reload, or at startup for whatever's already known
+/// — so that a replica of a dataset is a real, readable file on disk on
+/// every node that runs it, kept current automatically, not just
+/// fetchable on demand. This is what makes the replica usable for HA
+/// failover: a standby node doesn't have to be asked for the data before
+/// it has it.
+fn materialize_dataset(
+    swarm: &mut Swarm<RymBehaviour>,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
+    object_key: [u8; 32],
+    paths: &Paths,
+    manifest: &DatasetManifest,
+    index: &MaterializedIndex,
+    pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
+) {
+    let target_dir = paths.dataset_materialized_dir(&manifest.dataset_name);
+
+    // Remove any previously-materialized file this manifest no longer
+    // names — otherwise a file dropped from a later publish would leave a
+    // stale, potentially misleading copy on disk forever, undermining the
+    // whole point of "materialized = what the current manifest says".
+    let current_paths: std::collections::HashSet<&str> = manifest.entries.iter().map(|e| e.path.as_str()).collect();
+    prune_stale_materialized_files(&target_dir, &target_dir, &current_paths);
+    if let Ok(mut idx) = index.lock() {
+        if let Some(known) = idx.get_mut(&manifest.dataset_name) {
+            known.retain(|path, _| current_paths.contains(path.as_str()));
+        }
+    }
+
+    for entry in &manifest.entries {
+        // Skip entries already materialized under this exact hash — cheap,
+        // and means re-triggering materialization for a whole manifest
+        // (every reload, every startup) doesn't re-fetch/re-write files
+        // that haven't actually changed since last time.
+        let already_done = index
+            .lock()
+            .ok()
+            .and_then(|idx| idx.get(&manifest.dataset_name).and_then(|m| m.get(&entry.path).copied()))
+            == Some(entry.hash);
+        if already_done {
+            continue;
+        }
+        let dest = match safe_materialize_path(&target_dir, &entry.path) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(dataset = %manifest.dataset_name, path = %entry.path, error = %e, "refusing to materialize — unsafe path in manifest entry");
+                continue;
+            }
+        };
+        start_get(
+            swarm,
+            blob_store,
+            object_key,
+            entry.hash,
+            GetCompletion::Materialize {
+                dataset: manifest.dataset_name.clone(),
+                rel_path: entry.path.clone(),
+                dest,
+                index: index.clone(),
+            },
+            pending_gets,
+        );
+    }
+}
+
+/// Delete any file under `dir` (recursing into subdirectories) whose path
+/// relative to `base` isn't in `keep`, and prune directories left empty by
+/// that — used to keep a dataset's materialized files in exact sync with
+/// its current manifest, not just a superset that only ever grows. Best
+/// effort: a file that fails to delete is logged and left in place rather
+/// than treated as fatal, since a stale extra file is far less harmful
+/// than aborting materialization of the files that actually matter.
+fn prune_stale_materialized_files(base: &std::path::Path, dir: &std::path::Path, keep: &std::collections::HashSet<&str>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else { continue };
+        if file_type.is_dir() {
+            prune_stale_materialized_files(base, &path, keep);
+            let _ = std::fs::remove_dir(&path); // no-op (fails silently) if not empty
+        } else if file_type.is_file() {
+            if let Ok(rel) = path.strip_prefix(base) {
+                if !keep.contains(rel.to_string_lossy().as_ref()) {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => tracing::info!(path = %path.display(), "pruned stale materialized file no longer in manifest"),
+                        Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to prune stale materialized file"),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -712,10 +888,71 @@ enum FetchStage {
     Chunks { remaining: std::collections::VecDeque<[u8; 32]> },
 }
 
-/// State for a GetObject HTTP request that had to go over the network —
-/// either because the root blob itself isn't local, or because it is but
-/// names one or more chunks (see storage::Envelope) that aren't. `candidates`
-/// holds peers not yet tried *for the blob `hash` currently names*; on
+/// What to do once a `PendingGet` (or an immediately-local resolution — see
+/// `start_get`) finishes: either it's an HTTP GetObject request waiting on
+/// a oneshot reply, or it's the dataset materializer (see "Dataset
+/// materialization" below) wanting the object written straight to a file
+/// path instead — nothing on the other end waiting synchronously, so
+/// failures there are logged (`tracing`) rather than returned to a caller.
+enum GetCompletion {
+    Http(oneshot::Sender<Result<Option<GetObjectHandle>>>),
+    Materialize { dataset: String, rel_path: String, dest: PathBuf, index: MaterializedIndex },
+}
+
+/// Finish resolving a `hash` — `outcome` is `Ok(Some(size))` if it's now
+/// fully present in local storage, `Ok(None)` if it couldn't be found
+/// anywhere, `Err` on a hard failure (bad key, corrupt local data, ...).
+/// Shared tail end for both `GetCompletion` variants and every path that
+/// can produce one of these outcomes (immediately-local, or after a
+/// network fetch via `PendingGet`).
+fn finish_get(
+    completion: GetCompletion,
+    object_key: [u8; 32],
+    blob_store: &std::sync::Arc<storage::BlobStore>,
+    hash: [u8; 32],
+    outcome: Result<Option<u64>>,
+) {
+    match completion {
+        GetCompletion::Http(reply) => {
+            let result = outcome
+                .map(|maybe_size| maybe_size.map(|size| GetObjectHandle { object_key, blob_store: blob_store.clone(), size }));
+            let _ = reply.send(result);
+        }
+        GetCompletion::Materialize { dataset, rel_path, dest, index } => match outcome {
+            Ok(Some(_size)) => {
+                let blob_store = blob_store.clone();
+                tokio::spawn(async move {
+                    let dest_for_write = dest.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        storage::materialize_to_path(&blob_store, &object_key, &hash, &dest_for_write)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow!("blocking materialize task panicked: {e}")));
+                    match result {
+                        Ok(()) => {
+                            tracing::info!(dataset = %dataset, path = %dest.display(), "materialized dataset file");
+                            if let Ok(mut idx) = index.lock() {
+                                idx.entry(dataset).or_default().insert(rel_path, hash);
+                            }
+                        }
+                        Err(e) => tracing::warn!(dataset = %dataset, path = %dest.display(), error = %e, "failed to materialize dataset file"),
+                    }
+                });
+            }
+            Ok(None) => {
+                tracing::warn!(dataset = %dataset, path = %dest.display(), "couldn't materialize — object not found on any connected peer");
+            }
+            Err(e) => {
+                tracing::warn!(dataset = %dataset, path = %dest.display(), error = %e, "failed to materialize dataset file");
+            }
+        },
+    }
+}
+
+/// State for a `hash` resolution that had to go over the network — either
+/// because the root blob itself isn't local, or because it is but names one
+/// or more chunks (see storage::Envelope) that aren't. `candidates` holds
+/// peers not yet tried *for the blob `hash` currently names*; on
 /// OutboundFailure (timeout, no connection, unsupported protocol) or an
 /// explicit "I don't have it" response, we pop the next one and retry, so a
 /// single unresponsive peer doesn't strand the request. `peer_pool` is the
@@ -723,10 +960,10 @@ enum FetchStage {
 /// refill `candidates` each time `hash` moves on to a new chunk — a
 /// different chunk of the same object may live on a different peer. `size`
 /// is the object's total plaintext size, known once the root has been seen
-/// (0 until then) — carried along so the eventual `GetObjectHandle` can
-/// tell the HTTP layer a Content-Length without it needing to re-derive it.
+/// (0 until then) — carried along so `finish_get` can report it without
+/// needing to re-derive it.
 struct PendingGet {
-    reply: oneshot::Sender<Result<Option<GetObjectHandle>>>,
+    completion: GetCompletion,
     object_key: [u8; 32],
     hash: [u8; 32],
     size: u64,
@@ -735,11 +972,90 @@ struct PendingGet {
     peer_pool: Vec<PeerId>,
 }
 
+/// Resolve `hash` to `completion` — reply/materialize immediately if it's
+/// already fully local (bounded, cheap root read, same reasoning as before
+/// — see `storage::CHUNK_SIZE`), otherwise start fetching it from connected
+/// peers. Shared by HTTP GetObject requests (`handle_api_command`) and the
+/// dataset materializer (`materialize_dataset`, triggered on manifest
+/// adoption), which both need exactly the same "check local, chunk-by-chunk
+/// peer fallback, cache as it arrives" behavior.
+fn start_get(
+    swarm: &mut Swarm<RymBehaviour>,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
+    object_key: [u8; 32],
+    hash: [u8; 32],
+    completion: GetCompletion,
+    pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
+) {
+    let envelope = match storage::read_root_envelope(blob_store, &object_key, &hash) {
+        Ok(v) => v,
+        Err(e) => {
+            finish_get(completion, object_key, blob_store, hash, Err(e));
+            return;
+        }
+    };
+
+    if let Some(envelope) = envelope {
+        match envelope {
+            storage::Envelope::Inline(data) => {
+                finish_get(completion, object_key, blob_store, hash, Ok(Some(data.len() as u64)));
+                return;
+            }
+            storage::Envelope::Chunked { total_size, chunk_hashes } => {
+                let all_local = chunk_hashes.iter().all(|h| blob_store.has(h));
+                if all_local {
+                    finish_get(completion, object_key, blob_store, hash, Ok(Some(total_size)));
+                    return;
+                }
+                // At least one chunk isn't local — fetch the missing ones
+                // from connected peers, chunk by chunk, one candidate peer
+                // at a time per chunk (same no-fan-out philosophy as
+                // everything else in this GET path), caching each to disk
+                // as it arrives instead of buffering it in memory.
+                let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
+                let pending = PendingGet {
+                    completion,
+                    object_key,
+                    hash,
+                    size: total_size,
+                    stage: FetchStage::Chunks { remaining: chunk_hashes.into() },
+                    candidates: std::collections::VecDeque::new(),
+                    peer_pool,
+                };
+                drive_pending_get(swarm, blob_store, pending, pending_gets);
+                return;
+            }
+        }
+    }
+
+    // Root itself isn't local — try connected peers one at a time until one
+    // answers with data, a real "I don't have it", or we run out of
+    // candidates. No fan-out/racing multiple peers at once by design —
+    // simple and enough for a small trusted cluster.
+    let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
+    if peer_pool.is_empty() {
+        finish_get(completion, object_key, blob_store, hash, Ok(None));
+        return;
+    }
+    let pending = PendingGet {
+        completion,
+        object_key,
+        hash,
+        size: 0, // unknown until the root arrives
+        stage: FetchStage::Root,
+        candidates: peer_pool.iter().cloned().collect(),
+        peer_pool,
+    };
+    dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
+}
+
 fn handle_api_command(
     swarm: &mut Swarm<RymBehaviour>,
     cmd: ApiCommand,
     cfg: &ClusterConfig,
     blob_store: &std::sync::Arc<storage::BlobStore>,
+    manifests: &HashMap<String, DatasetManifest>,
+    materialized_index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) -> Result<()> {
     match cmd {
@@ -778,89 +1094,44 @@ fn handle_api_command(
                     return Ok(());
                 }
             };
-
-            // The root blob is always small — bounded to CHUNK_SIZE if the
-            // object is `Inline`, or a few dozen bytes per chunk if it's
-            // `Chunked` (a chunk-hash list, not the payload) — so reading
-            // and decrypting it here, inline on this loop, is cheap and
-            // bounded regardless of how big the object it names actually
-            // is. See storage::CHUNK_SIZE.
-            let envelope = match storage::read_root_envelope(blob_store, &object_key, &hash) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                    return Ok(());
-                }
-            };
-
-            if let Some(envelope) = envelope {
-                match envelope {
-                    storage::Envelope::Inline(data) => {
-                        // Already fully in hand from the cheap, bounded
-                        // read above — the actual bytes get re-read (still
-                        // cheap, still bounded) when the HTTP layer streams
-                        // the response; this reply just confirms it's local.
-                        let handle = GetObjectHandle {
-                            object_key,
-                            blob_store: blob_store.clone(),
-                            size: data.len() as u64,
-                        };
-                        let _ = reply.send(Ok(Some(handle)));
-                        return Ok(());
-                    }
-                    storage::Envelope::Chunked { total_size, chunk_hashes } => {
-                        let all_local = chunk_hashes.iter().all(|h| blob_store.has(h));
-                        if all_local {
-                            let handle = GetObjectHandle {
-                                object_key,
-                                blob_store: blob_store.clone(),
-                                size: total_size,
-                            };
-                            let _ = reply.send(Ok(Some(handle)));
-                            return Ok(());
-                        }
-                        // At least one chunk isn't local — fetch the
-                        // missing ones from connected peers, chunk by
-                        // chunk, one candidate peer at a time per chunk
-                        // (same no-fan-out philosophy as everything else
-                        // in this GET path), caching each to disk as it
-                        // arrives instead of buffering it in memory.
-                        let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
-                        let pending = PendingGet {
-                            reply,
-                            object_key,
-                            hash,
-                            size: total_size,
-                            stage: FetchStage::Chunks { remaining: chunk_hashes.into() },
-                            candidates: std::collections::VecDeque::new(),
-                            peer_pool,
-                        };
-                        drive_pending_get(swarm, blob_store, pending, pending_gets);
-                        return Ok(());
+            start_get(swarm, blob_store, object_key, hash, GetCompletion::Http(reply), pending_gets);
+        }
+        ApiCommand::DatasetStatus { name, reply } => {
+            let idx = materialized_index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut out = Vec::new();
+            for (dataset_name, manifest) in manifests.iter() {
+                if let Some(want) = &name {
+                    if want != dataset_name {
+                        continue;
                     }
                 }
+                let materialized_for_dataset = idx.get(dataset_name);
+                let mut entries = Vec::with_capacity(manifest.entries.len());
+                let mut materialized_entries = 0usize;
+                for e in &manifest.entries {
+                    let is_materialized = materialized_for_dataset.and_then(|m| m.get(&e.path)) == Some(&e.hash);
+                    if is_materialized {
+                        materialized_entries += 1;
+                    }
+                    entries.push(api::DatasetEntryStatus {
+                        path: e.path.clone(),
+                        size: e.size,
+                        hash: hex::encode(e.hash),
+                        materialized: is_materialized,
+                    });
+                }
+                let total_entries = manifest.entries.len();
+                out.push(api::DatasetStatus {
+                    name: dataset_name.clone(),
+                    version: manifest.version,
+                    fully_materialized: total_entries > 0 && materialized_entries == total_entries,
+                    materialized_entries,
+                    total_entries,
+                    entries,
+                });
             }
-
-            // Root itself isn't local — try connected peers one at a time
-            // until one answers with data, a real "I don't have it", or we
-            // run out of candidates. No fan-out/racing multiple peers at
-            // once by design — simple and enough for a small trusted
-            // cluster.
-            let peer_pool: Vec<PeerId> = swarm.connected_peers().cloned().collect();
-            if peer_pool.is_empty() {
-                let _ = reply.send(Ok(None));
-                return Ok(());
-            }
-            let pending = PendingGet {
-                reply,
-                object_key,
-                hash,
-                size: 0, // unknown until the root arrives
-                stage: FetchStage::Root,
-                candidates: peer_pool.iter().cloned().collect(),
-                peer_pool,
-            };
-            dispatch_next_candidate(swarm, pending, pending_gets);
+            drop(idx);
+            let _ = reply.send(out);
         }
     }
     Ok(())
@@ -871,6 +1142,7 @@ fn handle_api_command(
 /// candidates left, resolves the request with `Ok(None)` and drops it.
 fn dispatch_next_candidate(
     swarm: &mut Swarm<RymBehaviour>,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
     mut pending: PendingGet,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
 ) {
@@ -883,7 +1155,8 @@ fn dispatch_next_candidate(
             pending_gets.insert(req_id, pending);
         }
         None => {
-            let _ = pending.reply.send(Ok(None));
+            let PendingGet { completion, object_key, hash, .. } = pending;
+            finish_get(completion, object_key, blob_store, hash, Ok(None));
         }
     }
 }
@@ -906,12 +1179,9 @@ fn drive_pending_get(
             FetchStage::Chunks { remaining } => match remaining.front() {
                 Some(h) => *h,
                 None => {
-                    let handle = GetObjectHandle {
-                        object_key: pending.object_key,
-                        blob_store: blob_store.clone(),
-                        size: pending.size,
-                    };
-                    let _ = pending.reply.send(Ok(Some(handle)));
+                    let hash = pending.hash;
+                    let PendingGet { completion, object_key, size, .. } = pending;
+                    finish_get(completion, object_key, blob_store, hash, Ok(Some(size)));
                     return;
                 }
             },
@@ -930,7 +1200,7 @@ fn drive_pending_get(
 
         pending.hash = next_hash;
         pending.candidates = pending.peer_pool.iter().cloned().collect();
-        dispatch_next_candidate(swarm, pending, pending_gets);
+        dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
         return;
     }
 }
@@ -941,6 +1211,7 @@ fn handle_event(
     cfg: &mut ClusterConfig,
     paths: &Paths,
     blob_store: &std::sync::Arc<storage::BlobStore>,
+    materialized_index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
     manifests: &mut HashMap<String, DatasetManifest>,
 ) -> Result<()> {
@@ -1040,14 +1311,10 @@ fn handle_event(
                                     if let Err(e) = entry.save(&paths.dataset_manifest_path(&name)) {
                                         tracing::error!(error = %e, dataset = %name, "failed to persist synced dataset manifest");
                                     }
-                                    // Materializing entries to local disk
-                                    // (fetching any blobs we don't have yet
-                                    // and writing them under a replica
-                                    // path) is phase 3 — for now, adopting
-                                    // and persisting the manifest is the
-                                    // whole job; the blobs it references
-                                    // are already fetchable on demand via
-                                    // the existing blob protocol.
+                                    match cfg.object_key() {
+                                        Ok(object_key) => materialize_dataset(swarm, blob_store, object_key, paths, entry, materialized_index, pending_gets),
+                                        Err(e) => tracing::warn!(error = %e, dataset = %name, "bad object key — can't materialize"),
+                                    }
                                 }
                                 Ok(false) => {}
                                 Err(e) => tracing::warn!(from = %peer, dataset = %name, error = %e, "rejected dataset manifest from peer"),
@@ -1087,7 +1354,8 @@ fn handle_event(
                             let actual_hash = match blob_store.put_ciphertext(&ciphertext) {
                                 Ok(h) => h,
                                 Err(e) => {
-                                    let _ = pending.reply.send(Err(e));
+                                    let PendingGet { completion, object_key, hash, .. } = pending;
+                                    finish_get(completion, object_key, blob_store, hash, Err(e));
                                     return Ok(());
                                 }
                             };
@@ -1098,23 +1366,24 @@ fn handle_event(
                                     got = %hex::encode(actual_hash),
                                     "peer returned content that doesn't match the requested hash — trying next candidate"
                                 );
-                                dispatch_next_candidate(swarm, pending, pending_gets);
+                                dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
                                 return Ok(());
                             }
                             match &pending.stage {
                                 FetchStage::Root => {
                                     let envelope = match storage::decrypt_object(&pending.object_key, &ciphertext) {
                                         Ok(v) => v,
-                                        Err(e) => { let _ = pending.reply.send(Err(e)); return Ok(()); }
+                                        Err(e) => {
+                                            let PendingGet { completion, object_key, hash, .. } = pending;
+                                            finish_get(completion, object_key, blob_store, hash, Err(e));
+                                            return Ok(());
+                                        }
                                     };
                                     match storage::decode_envelope(&envelope) {
                                         Ok(storage::Envelope::Inline(data)) => {
-                                            let handle = GetObjectHandle {
-                                                object_key: pending.object_key,
-                                                blob_store: blob_store.clone(),
-                                                size: data.len() as u64,
-                                            };
-                                            let _ = pending.reply.send(Ok(Some(handle)));
+                                            let hash = pending.hash;
+                                            let PendingGet { completion, object_key, .. } = pending;
+                                            finish_get(completion, object_key, blob_store, hash, Ok(Some(data.len() as u64)));
                                         }
                                         Ok(storage::Envelope::Chunked { total_size, chunk_hashes }) => {
                                             pending.size = total_size;
@@ -1122,7 +1391,8 @@ fn handle_event(
                                             drive_pending_get(swarm, blob_store, pending, pending_gets);
                                         }
                                         Err(e) => {
-                                            let _ = pending.reply.send(Err(e));
+                                            let PendingGet { completion, object_key, hash, .. } = pending;
+                                            finish_get(completion, object_key, blob_store, hash, Err(e));
                                         }
                                     }
                                 }
@@ -1138,7 +1408,7 @@ fn handle_event(
                             // This peer doesn't have the blob `pending.hash`
                             // currently names (root or chunk) — another one
                             // might.
-                            dispatch_next_candidate(swarm, pending, pending_gets);
+                            dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
                         }
                     }
                 } else {
@@ -1153,7 +1423,7 @@ fn handle_event(
         })) => {
             if let Some(pending) = pending_gets.remove(&request_id) {
                 tracing::debug!(%request_id, %error, "blob request failed, trying next candidate");
-                dispatch_next_candidate(swarm, pending, pending_gets);
+                dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
             }
         }
         _ => {}

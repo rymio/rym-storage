@@ -4,7 +4,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
 };
 use rand::RngCore;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Root directory blobs are stored under, one file per content hash.
@@ -154,6 +154,64 @@ pub fn read_root_envelope(store: &BlobStore, key: &[u8; 32], hash: &[u8; 32]) ->
     };
     let envelope_bytes = decrypt_object(key, &root_ct)?;
     Ok(Some(decode_envelope(&envelope_bytes)?))
+}
+
+/// Read a fully-local object (root + every chunk, if `Chunked`) and write it
+/// to `dest`, atomically (temp file in the same directory, then rename —
+/// same pattern as `fsutil::write_private_atomic`, owner-only permissions)
+/// and one chunk at a time rather than assembling the whole thing in memory
+/// first — used by the dataset materializer (see main.rs) to keep a
+/// multi-gigabyte replicated file's memory footprint bounded the same way
+/// PUT/GET already are (see "Object chunking & streaming" in the README).
+/// Caller must have already confirmed `hash` (and every chunk it names) is
+/// present in `store` — this returns an error if anything's missing rather
+/// than trying to fetch it, since fetching needs network access this
+/// function doesn't have.
+pub fn materialize_to_path(store: &BlobStore, key: &[u8; 32], hash: &[u8; 32], dest: &Path) -> Result<()> {
+    let envelope = read_root_envelope(store, key, hash)?
+        .ok_or_else(|| anyhow!("object {} not present locally", hex::encode(hash)))?;
+
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp_path = dir.join(format!(
+        ".{}.materializing.{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("object"),
+        std::process::id()
+    ));
+
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options.mode(0o600);
+    }
+    let write_result = (|| -> Result<()> {
+        let mut file = open_options
+            .open(&tmp_path)
+            .with_context(|| format!("creating {}", tmp_path.display()))?;
+        match envelope {
+            Envelope::Inline(data) => file.write_all(&data)?,
+            Envelope::Chunked { chunk_hashes, .. } => {
+                for h in &chunk_hashes {
+                    let ct = store
+                        .get(h)?
+                        .ok_or_else(|| anyhow!("chunk {} unexpectedly missing", hex::encode(h)))?;
+                    let pt = decrypt_object(key, &ct)?;
+                    file.write_all(&pt)?;
+                }
+            }
+        }
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    std::fs::rename(&tmp_path, dest)
+        .with_context(|| format!("renaming {} into place at {}", tmp_path.display(), dest.display()))
 }
 
 /// Encrypt+store an object whose `size` bytes of plaintext already live on
