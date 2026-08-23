@@ -8,22 +8,24 @@ bakes private-network membership and encryption-at-rest in from the start,
 at the cost of being a much smaller, single-purpose piece of software).
 
 Builds and runs. `cargo test` covers it two ways (see "Testing" below):
-44 unit tests for the pure/security-relevant logic (encryption and
+50 unit tests for the pure/security-relevant logic (encryption and
 tamper-detection, chunk envelope encode/decode + exact-boundary chunking,
 config/manifest signature verification including forged-signature,
 wrong-admin-key, and forged/replayed-rotation rejection, path-traversal
-rejection, GC's live-set selection, TLS cert generation, CLI arg parsing),
-plus 7 black-box integration tests that spawn the real binary — one, two,
-or three nodes — and drive it over the actual HTTP API and CLI the way an
-operator would: a single-node PUT/GET/HEAD/DELETE round-trip (plain HTTP
-and HTTPS), two-node dataset replication with automatic materialization
-and health-endpoint reporting, GC reclaiming a superseded dataset blob
-while leaving a direct PUT and the current dataset content untouched, a
-GetObject fetching from a cluster peer it had genuinely never connected to
-before, and both admin-key recovery paths (`admin-rotate` propagating
-automatically via gossip, `admin-force-trust` recovering without losing a
-node's peer list). On top of that, it's also been manually exercised end
-to end, repeatedly, on localhost:
+rejection, GC's live-set selection, TLS cert generation, Prometheus output
+formatting, CLI arg parsing), plus 8 black-box integration tests that
+spawn the real binary — one, two, or three nodes — and drive it over the
+actual HTTP API and CLI the way an operator would: a single-node
+PUT/GET/HEAD/DELETE round-trip (plain HTTP and HTTPS), two-node dataset
+replication with automatic materialization and health-endpoint reporting,
+GC reclaiming a superseded dataset blob while leaving a direct PUT and the
+current dataset content untouched, a GetObject fetching from a cluster
+peer it had genuinely never connected to before, both admin-key recovery
+paths (`admin-rotate` propagating automatically via gossip,
+`admin-force-trust` recovering without losing a node's peer list), and
+`/metrics` reflecting real request/byte counts after actual traffic. On
+top of that, it's also been manually exercised end to end, repeatedly, on
+localhost:
 
 - **Single node**: `init` → `run` → HTTP `PUT`/`GET`/`HEAD` round-trip,
   auth rejection, malformed/oversized-hash rejection, path-traversal
@@ -777,8 +779,58 @@ Same shape as one element of the list above, for one dataset by name.
 → 404 dataset not known to this node
 ```
 
+### `GET /metrics`
+Prometheus text exposition format (`Content-Type: text/plain; version=0.0.4`).
+Requires the bearer token, unlike `/healthz` — a scrape endpoint reporting
+peer counts and dataset names isn't something to leave open to whatever
+can reach this port; Prometheus's `bearer_token` scrape-config option
+handles this without extra work. See "Observability" below for what's
+exposed and the design tradeoffs.
+```
+→ 200 <Prometheus text format>
+→ 401 missing/bad token
+```
+
 ### `GET /healthz`
 No auth required. `200 ok`.
+
+## Observability
+
+`GET /metrics` (see above) exposes, hand-rolled with no metrics client
+dependency (see `metrics.rs`'s module docs for why — the project's "small
+enough to audit" goal applies here too):
+
+- **HTTP-layer counters**: `rym_http_{put,get,head,delete}_requests_total`,
+  `rym_http_{put,get}_errors_total`, `rym_http_get_not_found_total`,
+  `rym_http_{put,get}_bytes_total`, `rym_http_delete_not_found_total`,
+  `rym_http_dataset_status_requests_total`. `rym_http_get_not_found_total`
+  is worth watching in particular — after the GetObject dial-around fix
+  (see "Known limitations" below), a sustained nonzero rate here means an
+  object genuinely isn't anywhere reachable, not just "wasn't connected to
+  the right peer yet."
+- **Storage**: `rym_blobs_count`, `rym_blobs_bytes` — computed fresh from
+  a directory listing on every scrape, not tracked incrementally, so
+  there's no in-memory counter that can drift from what's actually on
+  disk. This is the number to watch to confirm GC (`gc`/`--gc-interval`)
+  is actually keeping pace with what's being written, rather than SSHing
+  in to run `du` on the data dir.
+- **Cluster state**: `rym_connected_peers`, `rym_known_peers`,
+  `rym_config_version`, `rym_pending_gets` (in-flight object fetches not
+  yet resolved — a number that's persistently high suggests fetches are
+  stalling, e.g. a peer that's known but unreachable).
+- **Per-dataset gauges**, labeled `{name="..."}`: `rym_dataset_materialized`
+  (0/1), `rym_dataset_version`, `rym_dataset_entries_total`,
+  `rym_dataset_entries_materialized` — the same data `/v1/datasets`
+  reports, in a form a time-series database can alert on directly instead
+  of needing something to poll and parse JSON.
+
+What's deliberately not here: latency histograms/percentiles (the coarse
+request/error/byte counters above answer "is it working and how much
+traffic," which is what's actually alerted on for a service at this
+scale — add histograms if p99 latency specifically becomes a question
+worth answering), and GC run history (`rym_blobs_bytes` over time already
+shows whether GC is keeping pace, without needing a separate "time since
+last sweep" gauge).
 
 ## Known limitations / next steps
 
@@ -871,8 +923,9 @@ Runs both suites:
 
 - **Unit tests**, `#[cfg(test)] mod tests` inside the relevant source file
   (`storage.rs`, `config.rs`, `watch.rs`, `deploy.rs`, `gc.rs`, `tls.rs`,
-  and a `safe_materialize_path_tests`/`arg_parsing_tests` module in
-  `main.rs`) — fast, in-process, no network or spawned processes. Focused
+  `metrics.rs`, and a `safe_materialize_path_tests`/`arg_parsing_tests`
+  module in `main.rs`) — fast, in-process, no network or spawned processes.
+  Focused
   on correctness of pure logic and on the security-relevant properties
   that matter most here: a tampered or wrong-key ciphertext must fail to
   decrypt, a config/manifest signed by the wrong key must fail to verify,
@@ -904,7 +957,10 @@ Runs both suites:
   nodes tied at the same version with different signed/unsigned content,
   which config-sync's version-only comparison can't break the tie on; see
   the fix in `cmd_admin_force_trust`'s doc comment) that no amount of
-  reading the code would have surfaced as reliably as actually running it.
+  reading the code would have surfaced as reliably as actually running it,
+  and `/metrics` requiring auth and its counters reflecting a real PUT and
+  GET (request counts, byte totals, blob count) rather than just staying
+  at their zero-value defaults.
 
 Both suites are fast (a couple seconds total); the integration suite is
 what would catch a regression in the exact scenarios "Status" above was

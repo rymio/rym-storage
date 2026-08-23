@@ -78,6 +78,22 @@ impl BlobStore {
         }
     }
 
+    /// (blob count, total bytes on disk) — the whole point of `gc`/
+    /// `--gc-interval` is to keep this from growing forever; this is how an
+    /// operator actually sees whether that's working, via `/metrics` (see
+    /// `metrics.rs`) rather than SSHing in to run `du`.
+    pub fn stats(&self) -> Result<(usize, u64)> {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        for hash in self.list_hashes()? {
+            if let Some((size, _)) = self.blob_meta(&hash)? {
+                count += 1;
+                bytes += size;
+            }
+        }
+        Ok((count, bytes))
+    }
+
     /// Delete a blob. Idempotent — removing an already-absent blob is not
     /// an error, since GC and a concurrent fetch racing to conclude the same
     /// blob is unneeded is a normal outcome, not a bug.
@@ -429,6 +445,21 @@ mod tests {
         assert!(store.list_hashes().unwrap().is_empty());
         assert!(store.blob_meta(&hash).unwrap().is_none());
         store.remove(&hash).unwrap(); // idempotent, not an error
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn blob_store_stats_counts_and_sums() {
+        let dir = temp_dir("stats");
+        let store = BlobStore::new(dir.join("blobs")).unwrap();
+        assert_eq!(store.stats().unwrap(), (0, 0));
+
+        store.put_ciphertext(b"aaaaa").unwrap();
+        store.put_ciphertext(b"bbb").unwrap();
+        let (count, bytes) = store.stats().unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(bytes, 8);
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -923,3 +923,49 @@ fn admin_force_trust_recovers_without_losing_peer_list() {
     std::fs::remove_dir_all(&dir_a).ok();
     std::fs::remove_dir_all(&dir_b).ok();
 }
+
+#[test]
+fn metrics_endpoint_requires_auth_and_reflects_real_activity() {
+    let data_dir = temp_dir("metrics");
+    let listen_port = free_port();
+    let api_port = free_port();
+    let token = "metrics-test-token";
+
+    assert_success("init", &run_cmd(&["init", "--data-dir", data_dir.to_str().unwrap()]));
+    let _node = spawn_run(&data_dir, listen_port, api_port, token);
+    wait_for_healthz(api_port, Duration::from_secs(10));
+
+    let metrics_url = format!("http://127.0.0.1:{api_port}/metrics");
+
+    // No token, no metrics — same auth rule as every other /v1/* route
+    // (this endpoint isn't under /v1 but is treated the same way).
+    let (status, _) = curl(&[&metrics_url]);
+    assert_eq!(status, 401);
+
+    let (status, body) = curl(&[&metrics_url, "-H", &format!("Authorization: Bearer {token}")]);
+    assert_eq!(status, 200);
+    let before = String::from_utf8(body).unwrap();
+    assert!(before.contains("# TYPE rym_http_put_requests_total counter"));
+    assert!(before.contains("rym_http_put_requests_total 0\n"), "expected zero PUTs before any were made:\n{before}");
+    assert!(before.contains("rym_blobs_count 0\n"), "expected zero blobs on a fresh node:\n{before}");
+    assert!(before.contains("rym_connected_peers 0\n"));
+    assert!(before.contains("rym_known_peers 0\n"));
+
+    let content = b"metrics test content, twelve bytes shy of nothing";
+    let (status, put_body) = curl_put(api_port, token, content);
+    assert_eq!(status, 201);
+    let hash = extract_hash(&put_body);
+    let (status, _) = curl(&[&format!("http://127.0.0.1:{api_port}/v1/objects/{hash}"), "-H", &format!("Authorization: Bearer {token}")]);
+    assert_eq!(status, 200);
+
+    let (status, body) = curl(&[&metrics_url, "-H", &format!("Authorization: Bearer {token}")]);
+    assert_eq!(status, 200);
+    let after = String::from_utf8(body).unwrap();
+    assert!(after.contains("rym_http_put_requests_total 1\n"), "PUT count should have incremented:\n{after}");
+    assert!(after.contains(&format!("rym_http_put_bytes_total {}\n", content.len())), "PUT bytes should match what was stored:\n{after}");
+    assert!(after.contains("rym_http_get_requests_total 1\n"), "GET count should have incremented:\n{after}");
+    assert!(after.contains(&format!("rym_http_get_bytes_total {}\n", content.len())), "GET bytes should match what was fetched:\n{after}");
+    assert!(after.contains("rym_blobs_count 1\n"), "one blob should now be on disk:\n{after}");
+
+    std::fs::remove_dir_all(&data_dir).ok();
+}

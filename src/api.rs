@@ -12,6 +12,7 @@
 //!   DELETE /v1/objects/:hash                         -> 204/404, see below
 //!   GET    /v1/datasets                              -> [DatasetStatus] for every known dataset
 //!   GET    /v1/datasets/:name                        -> DatasetStatus, sync/materialization health
+//!   GET    /metrics                                   -> Prometheus text exposition (see metrics.rs)
 //!   GET    /healthz                                  -> 200 OK
 //!
 //! DELETE doesn't free any disk space itself — it only unregisters the hash
@@ -43,6 +44,7 @@
 //! this API accepts objects of any size (see README's "Known limitations"
 //! on why: multi-gigabyte backups are an explicit use case).
 
+use crate::metrics;
 use crate::storage;
 use axum::{
     body::{Body, Bytes},
@@ -114,6 +116,12 @@ pub enum ApiCommand {
         name: Option<String>,
         reply: oneshot::Sender<Vec<DatasetStatus>>,
     },
+    /// Node-loop-owned state for a `/metrics` scrape — see `metrics.rs`'s
+    /// module docs for why this can't just be read directly from the HTTP
+    /// layer the way `blob_store`/`metrics` (the HTTP-layer counters) can.
+    Metrics {
+        reply: oneshot::Sender<metrics::NodeSnapshot>,
+    },
 }
 
 /// One dataset's replication/materialization health, as reported by
@@ -155,6 +163,13 @@ pub struct ApiState {
     /// on the same filesystem as the blob store so nothing needs a
     /// cross-filesystem copy.
     pub tmp_dir: PathBuf,
+    /// Read directly from the HTTP layer for `/metrics`'s blob count/bytes
+    /// (see `storage::BlobStore::stats`) — safe to share like this (unlike
+    /// the `Swarm`) since it's just filesystem operations behind an `Arc`,
+    /// nothing that needs single-owner access.
+    pub blob_store: Arc<storage::BlobStore>,
+    /// HTTP-layer request counters for `/metrics` — see `metrics.rs`.
+    pub metrics: Arc<metrics::HttpMetrics>,
 }
 
 #[derive(Serialize)]
@@ -184,10 +199,22 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Thin wrapper around the actual handler so metrics can be recorded from
+/// one place (the final response status) instead of at every one of
+/// `put_object_impl`'s several early-return error sites.
 async fn put_object(State(state): State<ApiState>, request: Request) -> impl IntoResponse {
+    let response = put_object_impl(&state, request).await;
+    if response.status() != StatusCode::CREATED {
+        metrics::HttpMetrics::inc(&state.metrics.put_errors);
+    }
+    response
+}
+
+async fn put_object_impl(state: &ApiState, request: Request) -> axum::response::Response {
     if !check_auth(request.headers(), &state.token) {
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
+    metrics::HttpMetrics::inc(&state.metrics.put_requests);
 
     let tmp_path = state
         .tmp_dir
@@ -252,11 +279,10 @@ async fn put_object(State(state): State<ApiState>, request: Request) -> impl Int
     // (success or failure) — safe to clean up either way.
     let _ = tokio::fs::remove_file(&tmp_path).await;
     match result {
-        Ok(Ok(hash)) => (
-            StatusCode::CREATED,
-            Json(PutResponse { hash: hex::encode(hash) }),
-        )
-            .into_response(),
+        Ok(Ok(hash)) => {
+            metrics::HttpMetrics::add(&state.metrics.put_bytes, total);
+            (StatusCode::CREATED, Json(PutResponse { hash: hex::encode(hash) })).into_response()
+        }
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
     }
@@ -339,9 +365,13 @@ async fn get_object(
     if !check_auth(&headers, &state.token) {
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
+    metrics::HttpMetrics::inc(&state.metrics.get_requests);
     let hash = match parse_hash(&hash_hex) {
         Ok(h) => h,
-        Err(e) => return e.into_response(),
+        Err(e) => {
+            metrics::HttpMetrics::inc(&state.metrics.get_errors);
+            return e.into_response();
+        }
     };
 
     let (reply, rx) = oneshot::channel();
@@ -351,6 +381,7 @@ async fn get_object(
         .await
         .is_err()
     {
+        metrics::HttpMetrics::inc(&state.metrics.get_errors);
         return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
     }
 
@@ -364,12 +395,26 @@ async fn get_object(
             if let Ok(v) = HeaderValue::from_str(&handle.size.to_string()) {
                 resp_headers.insert(axum::http::header::CONTENT_LENGTH, v);
             }
+            // Counted here (the object is confirmed fully local and about
+            // to stream) rather than after the stream finishes — a client
+            // that disconnects mid-transfer would otherwise never be
+            // counted at all, undercounting what this node actually did.
+            metrics::HttpMetrics::add(&state.metrics.get_bytes, handle.size);
             let body = stream_object(handle.blob_store, handle.object_key, hash);
             (StatusCode::OK, resp_headers, body).into_response()
         }
-        Ok(Ok(None)) => err(StatusCode::NOT_FOUND, "object not found locally or on any connected peer").into_response(),
-        Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
+        Ok(Ok(None)) => {
+            metrics::HttpMetrics::inc(&state.metrics.get_not_found);
+            err(StatusCode::NOT_FOUND, "object not found locally or on any connected peer").into_response()
+        }
+        Ok(Err(e)) => {
+            metrics::HttpMetrics::inc(&state.metrics.get_errors);
+            err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+        Err(_) => {
+            metrics::HttpMetrics::inc(&state.metrics.get_errors);
+            err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response()
+        }
     }
 }
 
@@ -381,6 +426,7 @@ async fn delete_object(
     if !check_auth(&headers, &state.token) {
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
+    metrics::HttpMetrics::inc(&state.metrics.delete_requests);
     let hash = match parse_hash(&hash_hex) {
         Ok(h) => h,
         Err(e) => return e.into_response(),
@@ -396,7 +442,10 @@ async fn delete_object(
     }
     match rx.await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => err(StatusCode::NOT_FOUND, "not a directly-PUT object on this node (or already deleted)").into_response(),
+        Ok(false) => {
+            metrics::HttpMetrics::inc(&state.metrics.delete_not_found);
+            err(StatusCode::NOT_FOUND, "not a directly-PUT object on this node (or already deleted)").into_response()
+        }
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
     }
 }
@@ -409,6 +458,7 @@ async fn head_object(
     if !check_auth(&headers, &state.token) {
         return StatusCode::UNAUTHORIZED;
     }
+    metrics::HttpMetrics::inc(&state.metrics.head_requests);
     let hash = match parse_hash(&hash_hex) {
         Ok(h) => h,
         Err(_) => return StatusCode::BAD_REQUEST,
@@ -437,6 +487,7 @@ async fn list_datasets(State(state): State<ApiState>, headers: HeaderMap) -> imp
     if !check_auth(&headers, &state.token) {
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
+    metrics::HttpMetrics::inc(&state.metrics.dataset_status_requests);
     let (reply, rx) = oneshot::channel();
     if state
         .cmd_tx
@@ -460,6 +511,7 @@ async fn dataset_status(
     if !check_auth(&headers, &state.token) {
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
+    metrics::HttpMetrics::inc(&state.metrics.dataset_status_requests);
     let (reply, rx) = oneshot::channel();
     if state
         .cmd_tx
@@ -476,9 +528,49 @@ async fn dataset_status(
     }
 }
 
+/// `GET /metrics` — Prometheus text exposition. Requires the same bearer
+/// token as every other `/v1/*` route (unlike `/healthz`) — a scrape
+/// endpoint that reports peer counts and dataset names isn't something to
+/// leave open to whatever can reach this port; Prometheus's `bearer_token`
+/// scrape-config option makes this a non-issue for actually setting up
+/// scraping. Blob store stats are computed fresh on every scrape (a
+/// directory listing, offloaded to a blocking task so it doesn't stall
+/// this handler's executor thread) rather than tracked incrementally — see
+/// `metrics.rs`'s module docs for why.
+async fn metrics_handler(State(state): State<ApiState>, headers: HeaderMap) -> impl IntoResponse {
+    if !check_auth(&headers, &state.token) {
+        return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
+    }
+
+    let (reply, rx) = oneshot::channel();
+    if state.cmd_tx.send(ApiCommand::Metrics { reply }).await.is_err() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
+    }
+    let node_snapshot = match rx.await {
+        Ok(s) => s,
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
+    };
+
+    let blob_store = state.blob_store.clone();
+    let (blob_count, blob_bytes) = match tokio::task::spawn_blocking(move || blob_store.stats()).await {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("blob stats task panicked: {e}")).into_response(),
+    };
+
+    let body = metrics::render(&state.metrics, &node_snapshot, blob_count, blob_bytes);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4"),
+    );
+    (StatusCode::OK, resp_headers, body).into_response()
+}
+
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics_handler))
         .route("/v1/objects", post(put_object))
         .route("/v1/objects/:hash", get(get_object).head(head_object).delete(delete_object))
         .route("/v1/datasets", get(list_datasets))

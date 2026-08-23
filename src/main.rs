@@ -5,6 +5,7 @@ mod deploy;
 mod fsutil;
 mod gc;
 mod identity;
+mod metrics;
 mod protocol;
 mod storage;
 mod tls;
@@ -893,6 +894,8 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         cmd_tx,
         token: std::sync::Arc::new(api_token),
         tmp_dir: paths.tmp_uploads_dir.clone(),
+        blob_store: blob_store.clone(),
+        metrics: std::sync::Arc::new(metrics::HttpMetrics::default()),
     };
     let api_addr: std::net::SocketAddr = api_listen.parse().context("bad --api-listen address")?;
     match tls_paths {
@@ -1559,44 +1562,66 @@ fn handle_api_command(
             start_get(swarm, blob_store, object_key, hash, GetCompletion::Http(reply), &cfg.peers, pending_gets);
         }
         ApiCommand::DatasetStatus { name, reply } => {
-            let idx = materialized_index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut out = Vec::new();
-            for (dataset_name, manifest) in manifests.iter() {
-                if let Some(want) = &name {
-                    if want != dataset_name {
-                        continue;
-                    }
-                }
-                let materialized_for_dataset = idx.get(dataset_name);
-                let mut entries = Vec::with_capacity(manifest.entries.len());
-                let mut materialized_entries = 0usize;
-                for e in &manifest.entries {
-                    let is_materialized = materialized_for_dataset.and_then(|m| m.get(&e.path)) == Some(&e.hash);
-                    if is_materialized {
-                        materialized_entries += 1;
-                    }
-                    entries.push(api::DatasetEntryStatus {
-                        path: e.path.clone(),
-                        size: e.size,
-                        hash: hex::encode(e.hash),
-                        materialized: is_materialized,
-                    });
-                }
-                let total_entries = manifest.entries.len();
-                out.push(api::DatasetStatus {
-                    name: dataset_name.clone(),
-                    version: manifest.version,
-                    fully_materialized: total_entries > 0 && materialized_entries == total_entries,
-                    materialized_entries,
-                    total_entries,
-                    entries,
-                });
-            }
-            drop(idx);
-            let _ = reply.send(out);
+            let _ = reply.send(build_dataset_statuses(manifests, materialized_index, name.as_deref()));
+        }
+        ApiCommand::Metrics { reply } => {
+            let snapshot = metrics::NodeSnapshot {
+                connected_peers: swarm.connected_peers().count(),
+                known_peers: cfg.peers.len(),
+                config_version: cfg.version,
+                pending_gets: pending_gets.len(),
+                datasets: build_dataset_statuses(manifests, materialized_index, None),
+            };
+            let _ = reply.send(snapshot);
         }
     }
     Ok(())
+}
+
+/// Shared by `ApiCommand::DatasetStatus` (`/v1/datasets[/:name]`) and
+/// `ApiCommand::Metrics` (`/metrics`) — both need the exact same "compare
+/// each manifest's entries against what's actually been materialized"
+/// computation, just consumed differently (JSON vs. Prometheus gauges).
+/// `name_filter`, if given, restricts the result to that one dataset.
+fn build_dataset_statuses(
+    manifests: &HashMap<String, DatasetManifest>,
+    materialized_index: &MaterializedIndex,
+    name_filter: Option<&str>,
+) -> Vec<api::DatasetStatus> {
+    let idx = materialized_index.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut out = Vec::new();
+    for (dataset_name, manifest) in manifests.iter() {
+        if let Some(want) = name_filter {
+            if want != dataset_name {
+                continue;
+            }
+        }
+        let materialized_for_dataset = idx.get(dataset_name);
+        let mut entries = Vec::with_capacity(manifest.entries.len());
+        let mut materialized_entries = 0usize;
+        for e in &manifest.entries {
+            let is_materialized = materialized_for_dataset.and_then(|m| m.get(&e.path)) == Some(&e.hash);
+            if is_materialized {
+                materialized_entries += 1;
+            }
+            entries.push(api::DatasetEntryStatus {
+                path: e.path.clone(),
+                size: e.size,
+                hash: hex::encode(e.hash),
+                materialized: is_materialized,
+            });
+        }
+        let total_entries = manifest.entries.len();
+        out.push(api::DatasetStatus {
+            name: dataset_name.clone(),
+            version: manifest.version,
+            fully_materialized: total_entries > 0 && materialized_entries == total_entries,
+            materialized_entries,
+            total_entries,
+            entries,
+        });
+    }
+    out
 }
 
 /// Pop the next candidate peer for a pending GetObject and send the blob
