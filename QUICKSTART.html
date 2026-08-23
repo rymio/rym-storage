@@ -454,6 +454,30 @@ curl -s http://127.0.0.1:8787/v1/objects/<span class="ph">&lt;hash&gt;</span> \
   </section>
 
   <section>
+    <h2>Deploying to a new machine</h2>
+    <p class="section-note">The identity + add-peer + copy-the-binary dance from step 4, done in one command — for when B is a real remote host, not a second terminal on the same machine.</p>
+    <div class="code-label">shell</div>
+    <pre><code><span class="cmt"># from A, which holds admin.key — needs key-based ssh access to B already set up</span>
+./target/release/rym-storage deploy --data-dir ./node-a \
+    --deploy-ip <span class="ph">&lt;B's IP&gt;</span> --remote-path /opt/rym-storage \
+    --ssh-user <span class="ph">&lt;user&gt;</span> --self-addr /ip4/<span class="ph">&lt;A's IP&gt;</span>/tcp/4001</code></pre>
+    <p class="section-note" style="margin-top:14px;">
+      Mints B's node identity locally, registers it in A's cluster config (same bump+re-sign
+      <code>add-peer</code> does), then copies that identity, the signed config, the current
+      <code>rym-storage</code> binary, and a generated <code>start.sh</code> (with a random API
+      token baked in) to <code>B:/opt/rym-storage</code> over ssh/scp.
+    </p>
+    <div class="callout">
+      <span class="glyph">i</span>
+      <span>Prints the exact <code>ssh ... start.sh</code> line to run next. B comes up already a full cluster member — no <code>join</code>/<code>add-peer</code> needed there — and immediately starts fetching and materializing every registered dataset. The local config is only updated once the copy actually succeeds, so a failed deploy is safe to just retry.</span>
+    </div>
+    <div class="callout warn">
+      <span class="glyph">!</span>
+      <span>Ships the literal running binary, not a fresh build — B needs to match A's OS/CPU architecture. Cross-compile for B first if it doesn't.</span>
+    </div>
+  </section>
+
+  <section>
     <h2>Network ports</h2>
     <p class="section-note">Two listeners per node, both set on <code>run</code>.</p>
     <div class="table-wrap">
@@ -509,10 +533,31 @@ curl -s http://127.0.0.1:8787/v1/objects/<span class="ph">&lt;hash&gt;</span> \
 ./target/release/rym-storage dataset-publish --data-dir ./node-a \
     --name sigsau-db --file /var/db/sigsau.db:sigsau.db</code></pre>
     <p class="section-note" style="margin-top:14px;">
-      A running node on this data-dir picks the new manifest up within ~5s;
-      other nodes get it once they resync. The referenced files themselves
-      still fetch on demand via <code>GET</code>, not automatically on
-      manifest adoption — see the README's Dataset replication section.
+      A running node on this data-dir picks the new manifest up within ~5s and writes a real,
+      current copy of every file to <code>datasets-materialized/</code> automatically — every
+      other node does the same the moment it resyncs, not just the first time something
+      <code>GET</code>s it. That's what makes this usable as an HA replica, not just a cache.
+    </p>
+    <div class="callout">
+      <span class="glyph">i</span>
+      <span>Check any node's replication health with <code>GET /v1/datasets/sigsau-db</code> — reports <code>fully_materialized</code> plus a per-file breakdown.</span>
+    </div>
+
+    <p class="section-note" style="margin-top:26px;">
+      For a live file — a database that keeps growing — republish automatically instead of
+      running <code>dataset-publish</code> by hand every time it changes:
+    </p>
+    <div class="code-label">shell</div>
+    <pre><code>./target/release/rym-storage dataset-watch --data-dir ./node-a --name sigsau-db \
+    --sqlite-file /var/db/sigsau.db:sigsau.db</code></pre>
+    <p class="section-note" style="margin-top:10px;">
+      Polls the file and republishes on change. SQLite targets (<code>--sqlite-file</code>, or
+      any <code>.db</code>/<code>.sqlite</code>/<code>.sqlite3</code> found under a watched
+      <code>--dir</code>) are snapshotted with <code>VACUUM INTO</code> — safe against the
+      database being written to concurrently — instead of waiting for it to go quiet like a
+      plain file does. <code>--dir</code> walks a whole tree, skipping
+      <code>node_modules</code>/<code>.git</code>/<code>target</code>/etc. by default (add more
+      with <code>--ignore</code>).
     </p>
   </section>
 
@@ -521,6 +566,7 @@ curl -s http://127.0.0.1:8787/v1/objects/<span class="ph">&lt;hash&gt;</span> \
       <dt>full reference</dt><dd>README.md — architecture, security model, CLI reference, known limitations</dd>
       <dt>auth</dt><dd>every <code>/v1/*</code> route needs <code>Authorization: Bearer &lt;token&gt;</code></dd>
       <dt>health check</dt><dd><code>GET /healthz</code> — no auth required</dd>
+      <dt>replication status</dt><dd><code>GET /v1/datasets</code> or <code>GET /v1/datasets/:name</code></dd>
     </div>
   </footer>
 </main>

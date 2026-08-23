@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod dataset;
+mod deploy;
 mod fsutil;
 mod identity;
 mod protocol;
@@ -57,8 +58,8 @@ struct RymBehaviour {
 
 pub(crate) struct Paths {
     pub(crate) root: PathBuf,
-    node_key: PathBuf,
-    admin_key: PathBuf,
+    pub(crate) node_key: PathBuf,
+    pub(crate) admin_key: PathBuf,
     pub(crate) config: PathBuf,
     blobs_dir: PathBuf,
     /// Where the HTTP API spools an incoming PUT body while it streams in,
@@ -156,7 +157,20 @@ fn print_usage() {
          Start the node: listen, dial every peer in the config, serve blobs and\n      \
          config-sync requests over libp2p, AND serve an HTTP API (see api.rs) that\n      \
          apps like sigs.au can call to store/fetch objects. --api-token is required\n      \
-         unless RYM_API_TOKEN is set in the environment; there is no default.\n"
+         unless RYM_API_TOKEN is set in the environment; there is no default.\n\n  \
+         rym-storage deploy --data-dir DIR --deploy-ip IP --remote-path DIR\n      \
+         [--ssh-user USER] [--ssh-port 22] [--listen-port 4001] [--api-port 8787]\n      \
+         [--api-token TOKEN] [--self-addr MULTIADDR]\n      \
+         Requires admin.key (like add-peer). Generates a fresh node identity for the\n      \
+         new node locally, registers it in the cluster config (bumped + re-signed,\n      \
+         same as add-peer), then ships that identity + the signed config + the\n      \
+         current binary + a start.sh to IP:DIR over ssh/scp. Only persists the config\n      \
+         change here once the copy succeeds. The remote machine needs nothing done to\n      \
+         it beforehand beyond accepting your ssh key — running start.sh there brings\n      \
+         it up already a full cluster member, no join/add-peer needed on that end,\n      \
+         and it starts fetching+materializing every registered dataset automatically.\n      \
+         --self-addr registers THIS node's own address too, same as add-peer, if it's\n      \
+         not in the peer list yet.\n"
     );
 }
 
@@ -174,6 +188,7 @@ async fn main() -> Result<()> {
         "add-dataset" => cmd_add_dataset(&args)?,
         "dataset-publish" => cmd_dataset_publish(&args)?,
         "dataset-watch" => watch::cmd_dataset_watch(&args).await?,
+        "deploy" => deploy::cmd_deploy(&args)?,
         "run" => cmd_run(&args).await?,
         _ => print_usage(),
     }

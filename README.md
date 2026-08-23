@@ -429,6 +429,21 @@ rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]
     Starts the node: libp2p swarm (dials configured peers, serves blob
     + config-sync + dataset-sync protocols) and the HTTP API. --api-token
     is required unless RYM_API_TOKEN is set in the environment.
+
+rym-storage deploy --data-dir DIR --deploy-ip IP --remote-path DIR
+                    [--ssh-user USER] [--ssh-port 22]
+                    [--listen-port 4001] [--api-port 8787]
+                    [--api-token TOKEN] [--self-addr MULTIADDR]
+    Requires admin.key, like add-peer — this collapses join + add-peer +
+    getting the binary onto a new machine into one step, run from the
+    admin's own machine. Generates a fresh node identity for the new node
+    locally (so its peer id is known up front), registers it in the
+    cluster config (bumped + re-signed, same as add-peer), then ships
+    that identity + the signed config + the current binary + a start.sh
+    to IP:DIR over ssh/scp. The local config is only updated once the
+    copy actually succeeds — a failed deploy leaves nothing new
+    registered, so a retry starts clean. See "Deploying a new node"
+    below.
 ```
 
 ### Bringing up a 2-node cluster
@@ -466,6 +481,31 @@ permanently disconnected — the one working connection would have
 existed only because A happened to dial B first on that initial run.
 With `--self-addr`, A's entry rides along in the same synced config, so
 either node can dial the other after any restart, in any order.
+
+### Deploying a new node over ssh/scp
+
+`deploy` is the same end result as `join` + `add-peer` + manually copying
+the binary across, done in one command from an existing member that holds
+`admin.key`. It needs passwordless (key-based) ssh access to the target
+machine — nothing else has to be pre-installed or pre-configured there:
+
+```bash
+rym-storage deploy --data-dir ./node-a \
+    --deploy-ip 10.0.0.7 --remote-path /opt/rym-storage \
+    --ssh-user ubuntu --listen-port 4001 --api-port 8787 \
+    --self-addr /ip4/10.0.0.1/tcp/4001
+```
+
+This mints a node identity for the new node, adds it to node A's cluster
+config (bumping and re-signing it, same as `add-peer`), then copies the
+identity, that signed config, the currently-running `rym-storage` binary,
+and a generated `start.sh` (with a random `--api-token` baked in) to
+`ubuntu@10.0.0.7:/opt/rym-storage`. The command prints the exact `ssh ...
+start.sh` line to run next. Once started, the new node comes up already a
+full cluster member — no `join`/`add-peer` needed on that end — and begins
+fetching and materializing every registered dataset automatically the
+moment it connects back to node A (or any other member), per "Automatic
+republishing" above.
 
 ## HTTP API reference
 
@@ -586,6 +626,13 @@ Roughly in priority order if you're picking this back up:
    every past version remain in the content-addressed store forever, on
    every node that ever fetched them (see #4 above) — this is the same
    "no GC" gap, just also reachable via datasets now, not only direct PUTs.
+9. **`deploy` ships the literal running binary, not a build.** It works
+   as long as the target machine matches the admin machine's OS/CPU
+   architecture (the common case: a fleet of same-arch Linux boxes). It
+   will not work deploying e.g. from a Mac to a different-arch Linux host
+   — cross-compile the binary for the target first and run `deploy` from
+   somewhere that binary itself runs (there's no `--binary PATH` override
+   yet to substitute a different build without doing that).
 
 ## Building
 
@@ -593,12 +640,13 @@ Needs a reasonably current Rust toolchain (developed against `libp2p` 0.53
 + current `axum` 0.7 — anything from the last ~18 months should be fine).
 No unusual *build*-time dependencies. `cargo build`, `cargo run -- <subcommand>`.
 
-One optional *runtime* dependency: `dataset-watch --sqlite-file` (and
-auto-detected `.db`/`.sqlite`/`.sqlite3` files under `--dir`) shells out to
-the `sqlite3` CLI for `VACUUM INTO` snapshotting — needs it on `PATH` on
-whichever node runs `dataset-watch` against a SQLite database. Nothing else
-in this project touches it; `run`, `dataset-publish`, and plain-file
-`dataset-watch` targets have no dependency on it at all.
+Two optional *runtime* dependencies, each needed only for one specific
+command: `dataset-watch --sqlite-file` (and auto-detected
+`.db`/`.sqlite`/`.sqlite3` files under `--dir`) shells out to the `sqlite3`
+CLI for `VACUUM INTO` snapshotting; `deploy` shells out to `ssh`/`scp`
+(with key-based auth already set up to the target host) to copy itself
+onto a new node. Neither is needed for `run`, `dataset-publish`, or any
+other command.
 
 If you're building on something with an old rustc (pre-2025) you may hit
 a wall of `edition2024`/MSRV errors from transitive dependencies picking
