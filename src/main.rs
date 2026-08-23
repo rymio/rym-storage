@@ -3,9 +3,11 @@ mod config;
 mod dataset;
 mod deploy;
 mod fsutil;
+mod gc;
 mod identity;
 mod protocol;
 mod storage;
+mod tls;
 mod watch;
 
 use crate::api::{ApiCommand, ApiState, GetObjectHandle};
@@ -61,12 +63,22 @@ pub(crate) struct Paths {
     pub(crate) node_key: PathBuf,
     pub(crate) admin_key: PathBuf,
     pub(crate) config: PathBuf,
-    blobs_dir: PathBuf,
+    pub(crate) blobs_dir: PathBuf,
     /// Where the HTTP API spools an incoming PUT body while it streams in,
     /// before the node loop reads it back to encrypt+store (see api.rs).
     /// Same filesystem as `blobs_dir` so nothing needs a cross-filesystem
     /// copy.
     tmp_uploads_dir: PathBuf,
+    /// One zero-byte marker file per root hash ever handed back by
+    /// `PUT /v1/objects` and not since `DELETE`d — see `gc::RootRegistry`.
+    /// This is what stops garbage collection from reclaiming a standalone
+    /// object nothing else (no dataset manifest) points at.
+    pub(crate) object_roots_dir: PathBuf,
+    /// Where `--tls-self-signed` generates (once) and reuses this node's
+    /// self-signed HTTPS certificate + key — see `tls::ensure_self_signed`.
+    /// Unused when `run` is given `--tls-cert`/`--tls-key` (an
+    /// operator-supplied cert) or no TLS flags at all.
+    pub(crate) tls_dir: PathBuf,
     /// Where materialized dataset files (see "Object chunking & streaming"
     /// / the materializer in this file) are written — a real, readable
     /// copy of each dataset's current content on every node that runs it,
@@ -84,6 +96,8 @@ impl Paths {
             config: root.join("cluster.toml"),
             blobs_dir: root.join("blobs"),
             tmp_uploads_dir: root.join("tmp-uploads"),
+            object_roots_dir: root.join("object-roots"),
+            tls_dir: root.join("tls"),
             materialized_dir: root.join("datasets-materialized"),
             root,
         }
@@ -154,13 +168,21 @@ fn print_usage() {
          __pycache__/.venv/venv/dist/build plus anything matching --ignore.\n\n  \
          rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]\n      \
          [--api-listen 127.0.0.1:8787] [--api-token TOKEN]\n      \
+         [--gc-interval SECS] [--gc-min-age-secs 3600]\n      \
+         [--tls-cert PATH --tls-key PATH | --tls-self-signed\n      \
+         [--tls-self-signed-host NAME ...]]\n      \
          Start the node: listen, dial every peer in the config, serve blobs and\n      \
          config-sync requests over libp2p, AND serve an HTTP API (see api.rs) that\n      \
          apps like sigs.au can call to store/fetch objects. --api-token is required\n      \
-         unless RYM_API_TOKEN is set in the environment; there is no default.\n\n  \
+         unless RYM_API_TOKEN is set in the environment; there is no default.\n      \
+         --gc-interval is opt-in (absent = disabled) — runs a gc sweep on that cadence\n      \
+         (see the gc subcommand below). TLS is also opt-in (absent = plain HTTP,\n      \
+         logged as a warning at startup) — bring a cert/key pair, or use\n      \
+         --tls-self-signed to generate and reuse one automatically (see README's\n      \
+         Security model / TLS section for the tradeoff between the two).\n\n  \
          rym-storage deploy --data-dir DIR --deploy-ip IP --remote-path DIR\n      \
          [--ssh-user USER] [--ssh-port 22] [--listen-port 4001] [--api-port 8787]\n      \
-         [--api-token TOKEN] [--self-addr MULTIADDR]\n      \
+         [--api-token TOKEN] [--self-addr MULTIADDR] [--tls-self-signed]\n      \
          Requires admin.key (like add-peer). Generates a fresh node identity for the\n      \
          new node locally, registers it in the cluster config (bumped + re-signed,\n      \
          same as add-peer), then ships that identity + the signed config + the\n      \
@@ -170,7 +192,18 @@ fn print_usage() {
          it up already a full cluster member, no join/add-peer needed on that end,\n      \
          and it starts fetching+materializing every registered dataset automatically.\n      \
          --self-addr registers THIS node's own address too, same as add-peer, if it's\n      \
-         not in the peer list yet.\n"
+         not in the peer list yet. --tls-self-signed bakes --tls-self-signed into the\n      \
+         generated start.sh, so the new node serves HTTPS from its first start instead\n      \
+         of plain HTTP — worth it by default for a real remote host, see \"TLS\" above.\n\n  \
+         rym-storage gc --data-dir DIR [--dry-run] [--min-age-secs 3600]\n      \
+         Reclaims blobs nothing references any more: superseded content from a\n      \
+         dataset's previous manifest version(s). Never touches a blob directly PUT\n      \
+         via the HTTP API unless it's since been DELETEd (see HTTP API reference) —\n      \
+         those are tracked separately and kept forever until then. A blob younger\n      \
+         than --min-age-secs is never reclaimed regardless, so a concurrent in-flight\n      \
+         PUT/dataset-publish on a `run`ning node can't have its not-yet-referenced\n      \
+         blobs swept out from under it. --dry-run reports what would happen without\n      \
+         deleting anything.\n"
     );
 }
 
@@ -189,6 +222,7 @@ async fn main() -> Result<()> {
         "dataset-publish" => cmd_dataset_publish(&args)?,
         "dataset-watch" => watch::cmd_dataset_watch(&args).await?,
         "deploy" => deploy::cmd_deploy(&args)?,
+        "gc" => gc::cmd_gc(&args)?,
         "run" => cmd_run(&args).await?,
         _ => print_usage(),
     }
@@ -213,6 +247,51 @@ pub(crate) fn arg_values(args: &[String], flag: &str) -> Vec<String> {
         .filter(|(a, _)| a.as_str() == flag)
         .map(|(_, v)| v.clone())
         .collect()
+}
+
+#[cfg(test)]
+mod arg_parsing_tests {
+    use super::{arg_value, arg_values};
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn arg_value_finds_flag() {
+        let a = args(&["run", "--data-dir", "./node-a", "--listen", "/ip4/0.0.0.0/tcp/4001"]);
+        assert_eq!(arg_value(&a, "--data-dir", None).unwrap(), "./node-a");
+    }
+
+    #[test]
+    fn arg_value_falls_back_to_default() {
+        let a = args(&["run"]);
+        assert_eq!(arg_value(&a, "--listen", Some("/ip4/0.0.0.0/tcp/4001")).unwrap(), "/ip4/0.0.0.0/tcp/4001");
+    }
+
+    #[test]
+    fn arg_value_errors_when_missing_and_no_default() {
+        let a = args(&["run"]);
+        assert!(arg_value(&a, "--data-dir", None).is_err());
+    }
+
+    #[test]
+    fn arg_value_errors_when_flag_is_last_token_with_no_value() {
+        let a = args(&["run", "--data-dir"]);
+        assert!(arg_value(&a, "--data-dir", None).is_err());
+    }
+
+    #[test]
+    fn arg_values_collects_every_occurrence_in_order() {
+        let a = args(&["dataset-publish", "--file", "a:a", "--name", "ds", "--file", "b:b"]);
+        assert_eq!(arg_values(&a, "--file"), vec!["a:a".to_string(), "b:b".to_string()]);
+    }
+
+    #[test]
+    fn arg_values_empty_when_flag_absent() {
+        let a = args(&["run"]);
+        assert!(arg_values(&a, "--file").is_empty());
+    }
 }
 
 fn cmd_init(args: &[String]) -> Result<()> {
@@ -465,7 +544,44 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         .ok()
         .or_else(|| std::env::var("RYM_API_TOKEN").ok())
         .ok_or_else(|| anyhow!("no API token: pass --api-token or set RYM_API_TOKEN"))?;
+    // Absent (default) disables periodic GC entirely — same behavior as
+    // before this existed. Set to opt in once you're comfortable with what
+    // `gc` reclaims (see its --dry-run output first).
+    let gc_interval_secs: Option<u64> = match arg_value(args, "--gc-interval", None) {
+        Ok(v) => Some(v.parse().context("--gc-interval must be a non-negative integer")?),
+        Err(_) => None,
+    };
+    let gc_min_age_secs: u64 = arg_value(args, "--gc-min-age-secs", Some("3600"))?
+        .parse()
+        .context("--gc-min-age-secs must be a non-negative integer")?;
     let paths = Paths::new(&data_dir);
+
+    // TLS is opt-in on three mutually exclusive paths: bring your own
+    // cert/key, ask for a self-signed one, or (default, unchanged from
+    // before TLS support existed) plain HTTP. See tls.rs for why
+    // self-signed is a real option here, not just a toy.
+    let tls_cert = arg_value(args, "--tls-cert", None).ok();
+    let tls_key = arg_value(args, "--tls-key", None).ok();
+    let tls_self_signed = args.iter().any(|a| a == "--tls-self-signed");
+    let tls_self_signed_hosts = arg_values(args, "--tls-self-signed-host");
+    if tls_self_signed && (tls_cert.is_some() || tls_key.is_some()) {
+        return Err(anyhow!("--tls-self-signed is mutually exclusive with --tls-cert/--tls-key"));
+    }
+    let tls_paths: Option<(PathBuf, PathBuf)> = match (tls_cert, tls_key, tls_self_signed) {
+        (None, None, false) => None,
+        (Some(cert), Some(key), false) => Some((PathBuf::from(cert), PathBuf::from(key))),
+        (None, None, true) => Some(tls::ensure_self_signed(&paths.tls_dir, &tls_self_signed_hosts)?),
+        (Some(_), None, false) | (None, Some(_), false) => {
+            return Err(anyhow!("--tls-cert and --tls-key must both be given together"))
+        }
+        (Some(_), _, true) | (_, Some(_), true) => unreachable!("ruled out above"),
+    };
+    if tls_paths.is_none() {
+        tracing::warn!(
+            "HTTP API starting without TLS — traffic (including the bearer token) is \
+             unencrypted on the wire. Pass --tls-cert/--tls-key or --tls-self-signed to enable it."
+        );
+    }
 
     let node_key = identity::load_or_generate_node_key(&paths.node_key)?;
     let local_peer_id = PeerId::from(node_key.public());
@@ -569,6 +685,10 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         std::fs::remove_dir_all(&paths.tmp_uploads_dir)?;
     }
     std::fs::create_dir_all(&paths.tmp_uploads_dir)?;
+    // Arc'd for the same reason blob_store is — PutObject/DeleteObject
+    // handling touches it from a spawned task rather than blocking this
+    // loop, and `gc`'s own process reads the same directory independently.
+    let root_registry = std::sync::Arc::new(gc::RootRegistry::new(&paths.object_roots_dir)?);
 
     // HTTP API runs as its own task; it only ever talks to this loop
     // through `cmd_rx`, never touching the Swarm directly.
@@ -579,11 +699,22 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         tmp_dir: paths.tmp_uploads_dir.clone(),
     };
     let api_addr: std::net::SocketAddr = api_listen.parse().context("bad --api-listen address")?;
-    tokio::spawn(async move {
-        if let Err(e) = api::serve(api_addr, api_state).await {
-            tracing::error!(error = %e, "HTTP API server exited");
+    match tls_paths {
+        Some((cert_path, key_path)) => {
+            tokio::spawn(async move {
+                if let Err(e) = api::serve_tls(api_addr, api_state, cert_path, key_path).await {
+                    tracing::error!(error = %e, "HTTPS API server exited");
+                }
+            });
         }
-    });
+        None => {
+            tokio::spawn(async move {
+                if let Err(e) = api::serve(api_addr, api_state).await {
+                    tracing::error!(error = %e, "HTTP API server exited");
+                }
+            });
+        }
+    }
 
     // Outstanding network blob fetches, keyed by the OutboundRequestId
     // libp2p handed back from send_request. Filled in on GetObject when
@@ -620,6 +751,10 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     // newer version *from*). Poll for out-of-band edits and adopt them the
     // same way a peer-synced config would be adopted.
     let mut cfg_reload_tick = tokio::time::interval(Duration::from_secs(5));
+    // Placeholder duration when disabled (the common case, see
+    // gc_interval_secs above) — the `if` guard on the select! branch below
+    // is what actually stops it from ever firing meaningfully.
+    let mut gc_tick = tokio::time::interval(Duration::from_secs(gc_interval_secs.unwrap_or(3600)));
 
     loop {
         tokio::select! {
@@ -628,8 +763,30 @@ async fn cmd_run(args: &[String]) -> Result<()> {
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(cmd) => handle_api_command(&mut swarm, cmd, &cfg, &blob_store, &manifests, &materialized_index, &mut pending_gets)?,
+                    Some(cmd) => handle_api_command(&mut swarm, cmd, &cfg, &blob_store, &root_registry, &manifests, &materialized_index, &mut pending_gets)?,
                     None => { /* all senders dropped; keep running the swarm anyway */ }
+                }
+            }
+            _ = gc_tick.tick(), if gc_interval_secs.is_some() => {
+                match cfg.object_key() {
+                    Ok(object_key) => {
+                        let blob_store = blob_store.clone();
+                        let root_registry = root_registry.clone();
+                        let manifests_snapshot: Vec<DatasetManifest> = manifests.values().cloned().collect();
+                        let min_age = Duration::from_secs(gc_min_age_secs);
+                        tokio::spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || -> Result<gc::GcStats> {
+                                let live = gc::collect_live_set(&blob_store, &object_key, &root_registry, manifests_snapshot.iter())?;
+                                gc::sweep(&blob_store, &live, min_age, false)
+                            }).await;
+                            match result {
+                                Ok(Ok(stats)) => tracing::info!(?stats, "periodic gc sweep"),
+                                Ok(Err(e)) => tracing::warn!(error = %e, "periodic gc sweep failed"),
+                                Err(e) => tracing::warn!(error = %e, "periodic gc sweep task panicked"),
+                            }
+                        });
+                    }
+                    Err(e) => tracing::warn!(error = %e, "periodic gc: bad object key — skipping this cycle"),
                 }
             }
             _ = sync_tick.tick() => {
@@ -783,6 +940,44 @@ fn safe_materialize_path(base: &std::path::Path, rel_path: &str) -> Result<PathB
         }
     }
     Ok(base.join(rel))
+}
+
+#[cfg(test)]
+mod safe_materialize_path_tests {
+    use super::safe_materialize_path;
+    use std::path::Path;
+
+    #[test]
+    fn accepts_plain_relative_paths() {
+        let base = Path::new("/data/datasets-materialized/ds");
+        assert_eq!(
+            safe_materialize_path(base, "sigsau.db").unwrap(),
+            base.join("sigsau.db")
+        );
+        assert_eq!(
+            safe_materialize_path(base, "sub/dir/file.txt").unwrap(),
+            base.join("sub/dir/file.txt")
+        );
+    }
+
+    #[test]
+    fn rejects_parent_traversal() {
+        let base = Path::new("/data/datasets-materialized/ds");
+        assert!(safe_materialize_path(base, "../../../../tmp/escaped.txt").is_err());
+        assert!(safe_materialize_path(base, "sub/../../escaped.txt").is_err());
+    }
+
+    #[test]
+    fn rejects_absolute_paths() {
+        let base = Path::new("/data/datasets-materialized/ds");
+        assert!(safe_materialize_path(base, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_empty_path() {
+        let base = Path::new("/data/datasets-materialized/ds");
+        assert!(safe_materialize_path(base, "").is_err());
+    }
 }
 
 /// Kick off materialization of every entry in `manifest`: ensure each is
@@ -1069,6 +1264,7 @@ fn handle_api_command(
     cmd: ApiCommand,
     cfg: &ClusterConfig,
     blob_store: &std::sync::Arc<storage::BlobStore>,
+    root_registry: &std::sync::Arc<gc::RootRegistry>,
     manifests: &HashMap<String, DatasetManifest>,
     materialized_index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
@@ -1089,14 +1285,34 @@ fn handle_api_command(
             // duration. storage::seal_and_store itself reads tmp_path in
             // CHUNK_SIZE pieces rather than loading it into memory whole.
             let blob_store = blob_store.clone();
+            let root_registry = root_registry.clone();
             tokio::spawn(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    storage::seal_and_store(&blob_store, &object_key, &tmp_path, size)
+                    let hash = storage::seal_and_store(&blob_store, &object_key, &tmp_path, size)?;
+                    // Register BEFORE returning the hash to the caller — a
+                    // GC sweep landing between these two would otherwise see
+                    // a brand new, unreferenced-by-anything root and (once
+                    // it ages past the grace period) reclaim an object the
+                    // caller was never told failed to save.
+                    root_registry.register(&hash)?;
+                    Ok(hash)
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("blocking put task panicked: {e}")));
                 let _ = reply.send(result);
             });
+        }
+        ApiCommand::DeleteObject { hash, reply } => {
+            let was_registered = root_registry.unregister(&hash).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "failed to unregister object root — leaving it protected");
+                false
+            });
+            // Doesn't touch the blob store directly — `gc` (or the optional
+            // periodic sweep) reclaims it later, once nothing else (e.g. a
+            // dataset manifest) still references it and it's aged past the
+            // grace period. Deleting inline here would risk racing an
+            // in-flight GET of the same hash.
+            let _ = reply.send(was_registered);
         }
         ApiCommand::HasObjectLocal { hash, reply } => {
             let _ = reply.send(blob_store.has(&hash));

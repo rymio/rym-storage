@@ -189,3 +189,114 @@ pub fn new_cluster(admin_key: &SigningKey) -> ClusterConfig {
     cfg.sign(admin_key);
     cfg
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn admin() -> SigningKey {
+        SigningKey::generate(&mut rand::rngs::OsRng)
+    }
+
+    #[test]
+    fn new_cluster_verifies() {
+        let admin_key = admin();
+        let cfg = new_cluster(&admin_key);
+        cfg.verify().unwrap();
+    }
+
+    #[test]
+    fn tampering_after_signing_breaks_verification() {
+        let admin_key = admin();
+        let mut cfg = new_cluster(&admin_key);
+        cfg.peers.push(PeerEntry { peer_id: "fake".into(), addr: "/ip4/1.2.3.4/tcp/1".into() });
+        // signature was over the config *before* this push — must no longer verify
+        assert!(cfg.verify().is_err());
+    }
+
+    #[test]
+    fn sign_then_verify_after_legitimate_edit() {
+        let admin_key = admin();
+        let mut cfg = new_cluster(&admin_key);
+        cfg.peers.push(PeerEntry { peer_id: "real".into(), addr: "/ip4/1.2.3.4/tcp/1".into() });
+        cfg.version += 1;
+        cfg.sign(&admin_key);
+        cfg.verify().unwrap();
+    }
+
+    #[test]
+    fn merge_incoming_rejects_lower_or_equal_version() {
+        let admin_key = admin();
+        let mut cfg = new_cluster(&admin_key); // version 0
+        cfg.version = 5;
+        cfg.sign(&admin_key);
+
+        let mut incoming = cfg.clone();
+        incoming.version = 5; // same version — not newer
+        assert!(!cfg.clone().merge_incoming(incoming).unwrap());
+
+        let mut older = cfg.clone();
+        older.version = 3;
+        older.sign(&admin_key);
+        assert!(!cfg.clone().merge_incoming(older).unwrap());
+    }
+
+    #[test]
+    fn merge_incoming_accepts_newer_verified_config() {
+        let admin_key = admin();
+        let mut cfg = new_cluster(&admin_key);
+        let mut newer = cfg.clone();
+        newer.version = 1;
+        newer.peers.push(PeerEntry { peer_id: "p".into(), addr: "/ip4/1.2.3.4/tcp/1".into() });
+        newer.sign(&admin_key);
+
+        assert!(cfg.merge_incoming(newer.clone()).unwrap());
+        assert_eq!(cfg.version, 1);
+        assert_eq!(cfg.peers, newer.peers);
+    }
+
+    #[test]
+    fn merge_incoming_rejects_different_admin_key() {
+        let admin_key = admin();
+        let mut cfg = new_cluster(&admin_key);
+
+        let other_admin = admin();
+        let mut foreign = new_cluster(&other_admin);
+        foreign.version = 99;
+
+        assert!(cfg.merge_incoming(foreign).is_err());
+    }
+
+    #[test]
+    fn merge_incoming_rejects_forged_signature() {
+        let admin_key = admin();
+        let mut cfg = new_cluster(&admin_key);
+
+        // Same admin_verify_key_hex as `cfg`, but signed by a DIFFERENT key
+        // — simulates a peer that knows the public key but not the private
+        // one, trying to sneak in a bumped version.
+        let attacker_key = admin();
+        let mut forged = cfg.clone();
+        forged.version = 1;
+        forged.peers.push(PeerEntry { peer_id: "attacker".into(), addr: "/ip4/6.6.6.6/tcp/1".into() });
+        forged.sign(&attacker_key); // wrong key — signature won't match admin_verify_key_hex
+
+        assert!(cfg.merge_incoming(forged).is_err());
+    }
+
+    #[test]
+    fn save_load_roundtrip() {
+        let admin_key = admin();
+        let cfg = new_cluster(&admin_key);
+        let path = std::env::temp_dir().join(format!(
+            "rym-config-test-{}-{}.toml",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        cfg.save(&path).unwrap();
+        let loaded = ClusterConfig::load(&path).unwrap();
+        loaded.verify().unwrap();
+        assert_eq!(loaded.swarm_key_hex, cfg.swarm_key_hex);
+        std::fs::remove_file(&path).ok();
+    }
+}

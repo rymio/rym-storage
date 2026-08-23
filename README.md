@@ -7,8 +7,19 @@ object store you still have to run, secure, and replicate yourself — this
 bakes private-network membership and encryption-at-rest in from the start,
 at the cost of being a much smaller, single-purpose piece of software).
 
-Builds and runs; no automated test suite yet, but manually exercised end
-to end, repeatedly, on localhost:
+Builds and runs. `cargo test` covers it two ways (see "Testing" below):
+38 unit tests for the pure/security-relevant logic (encryption and
+tamper-detection, chunk envelope encode/decode + exact-boundary chunking,
+config/manifest signature verification including forged-signature and
+wrong-admin-key rejection, path-traversal rejection, GC's live-set
+selection, CLI arg parsing), plus 3 black-box integration tests that spawn
+the real binary — one or two nodes — and drive it over the actual HTTP API
+and CLI the way an operator would: a single-node PUT/GET/HEAD/DELETE
+round-trip, two-node dataset replication + automatic materialization +
+health-endpoint reporting, and GC reclaiming a superseded dataset blob
+while leaving a direct PUT and the current dataset content untouched. On
+top of that, it's also been manually exercised end to end, repeatedly, on
+localhost:
 
 - **Single node**: `init` → `run` → HTTP `PUT`/`GET`/`HEAD` round-trip,
   auth rejection, malformed/oversized-hash rejection, path-traversal
@@ -59,8 +70,8 @@ their source files or their on-disk replicas current (fixed by
 `dataset-watch` and the materializer — see "Dataset replication").
 
 Not yet exercised: a real multi-machine deployment (only localhost so
-far), admin-key rotation, and object/blob deletion (not implemented — see
-Known limitations).
+far) and admin-key rotation (still not implemented — see Known
+limitations).
 
 ## Design goals (why it looks like this)
 
@@ -68,17 +79,21 @@ Known limitations).
    versioned config file, not a DHT. A node that doesn't know your swarm
    key can't complete the transport handshake with you at all, regardless
    of whether it can reach you on the network.
-2. **Encryption is not optional.** Nothing this node sends over the wire
-   (blob content, config, manifests) is ever unencrypted. The HTTP API only
-   accepts plaintext at the boundary (from the trusted caller, e.g.
-   sigs.au) — one caveat: a streamed PUT spools that plaintext to a temp
-   file under `--data-dir/tmp-uploads` while the body is still arriving,
-   before it's read back and encrypted (see "Object chunking & streaming").
-   That file is owner-only (`0600`) and deleted the moment the request
-   finishes, same handling as every other sensitive file under
-   `--data-dir` — but it does mean disk encryption / physical security of
-   the data-dir matters for data briefly in flight, not only for what's
-   permanently stored.
+2. **Encryption is not optional** for node-to-node traffic. Nothing this
+   node sends to another node over the wire (blob content, config,
+   manifests) is ever unencrypted. The HTTP API is the boundary where it
+   accepts plaintext from the trusted caller (e.g. sigs.au) — that
+   boundary itself is plain HTTP unless `run` is given `--tls-cert`/
+   `--tls-key` or `--tls-self-signed` (see "TLS" under Security model);
+   it's opt-in rather than mandatory because loopback-only is the default
+   and the caller is usually on the same host. One more caveat regardless
+   of TLS there: a streamed PUT spools that plaintext to a temp file under
+   `--data-dir/tmp-uploads` while the body is still arriving, before it's
+   read back and encrypted (see "Object chunking & streaming"). That file
+   is owner-only (`0600`) and deleted the moment the request finishes,
+   same handling as every other sensitive file under `--data-dir` — but it
+   does mean disk encryption / physical security of the data-dir matters
+   for data briefly in flight, not only for what's permanently stored.
 3. **Two keys, two jobs, never confused.** The *swarm key* controls who
    can join the network at all (transport-level, via `libp2p-pnet`). The
    *object key* controls who can read stored content (application-level,
@@ -145,7 +160,7 @@ Two listeners per node, both configurable on `run`:
 | Port | Flag | Default | Direction | Protected by |
 |---|---|---|---|---|
 | libp2p swarm | `--listen` | `/ip4/0.0.0.0/tcp/4001` | Inbound, from other cluster members (and outbound to them — every node dials every peer in its config) | The swarm-key `pnet` handshake — a TCP connection from anyone without the swarm key completes the TCP handshake but never gets past the private-network handshake, so the port can be internet-facing without exposing anything to non-members. Noise then encrypts the session on top of that. |
-| HTTP API | `--api-listen` | `127.0.0.1:8787` | Inbound, from whatever app calls this node (e.g. sigs.au) | A single static bearer token only (see "HTTP API reference") — no mTLS, no per-client identity. The loopback-only default is deliberate; if you need it reachable from another host, put it behind something that adds real transport security (a reverse proxy with TLS, a private network / VPN, an SSH tunnel) rather than exposing `--api-listen` directly. |
+| HTTP API | `--api-listen` | `127.0.0.1:8787` | Inbound, from whatever app calls this node (e.g. sigs.au) | A single static bearer token (see "HTTP API reference"), plus optional TLS — plain HTTP unless `run` is given `--tls-cert`/`--tls-key` or `--tls-self-signed` (see "TLS" below). No per-client identity either way. The loopback-only default is deliberate; if you need it reachable from another host, enable TLS (self-signed is fine on a private network you control) rather than exposing plain `--api-listen` directly — or put it behind a reverse proxy / VPN / SSH tunnel if you'd rather terminate TLS there instead. |
 
 Each node needs its libp2p port reachable by every other node in the
 cluster (see `add-peer`'s `--addr`/`--self-addr` and the 2-node walkthrough
@@ -210,6 +225,36 @@ Each libp2p connection is also independently encrypted via Noise
 (forward-secret per-session keys) on top of the swarm-key handshake — so
 even within the private network, one node can't passively snoop another
 pair's traffic.
+
+### TLS
+
+The libp2p side has always been encrypted (Noise, above); the HTTP API
+side is plain HTTP unless `run` gets one of:
+
+- **`--tls-cert PATH --tls-key PATH`** — a cert/key pair you already have
+  (CA-issued or otherwise). The correct choice whenever server
+  authentication actually matters — a client verifying against a real CA
+  is protected against an active machine-in-the-middle, not just passive
+  observation.
+- **`--tls-self-signed`** (optionally with `--tls-self-signed-host NAME`,
+  repeatable, for extra SANs beyond `localhost`/`127.0.0.1`) — generates a
+  self-signed certificate the first time `run` starts and reuses it
+  (stored at `--data-dir/tls/{cert,key}.pem`, owner-only + atomic write,
+  same as every other key file — see "On-disk persistence") on every
+  restart after that, rather than regenerating it. Genuinely useful, not
+  just a toy, for the common case here: nodes on a private network you
+  control, where getting a CA-issued cert for an internal address is more
+  friction than it's worth. It stops the bearer token and every object's
+  plaintext from being readable by anything passively observing the wire.
+  It does **not** authenticate the server to a client that hasn't pinned
+  this specific certificate's fingerprint — a caller that disables
+  verification to talk to it (`curl -k`, `InsecureSkipVerify`, ...) is
+  still exposed to an active MITM on the network path, same as plain HTTP
+  would be against that specific threat. Pin the fingerprint if that
+  matters for your deployment, or bring a real cert instead.
+
+Neither flag changes the default: with neither passed, `run` serves plain
+HTTP exactly as it always has, and logs a warning at startup saying so.
 
 ## Config replication
 
@@ -376,6 +421,49 @@ target to be quiet before publishing, but doesn't make SQLite entries wait
 on that, so a dataset made entirely of `--sqlite-file`/auto-detected
 targets reacts on every tick a change is seen, no debounce delay at all.
 
+## Garbage collection
+
+Blobs used to accumulate forever with no way to reclaim any of them. `gc`
+(the standalone subcommand, or `run --gc-interval` to do it automatically)
+now reclaims exactly one thing: blobs left behind by a dataset's
+*previous* manifest version(s) — content `dataset-publish`/`dataset-watch`
+superseded with a later publish. It reclaims nothing else. Specifically,
+it never reclaims a blob you `PUT` directly via the HTTP API, no matter
+how old or apparently unreferenced — every successful `PUT /v1/objects`
+registers its hash in a small persistent "keep forever" list (see
+`gc::RootRegistry` in `src/gc.rs`), and that's the only thing that ever
+removes an entry from it (see `DELETE /v1/objects/:hash` below). There's
+no reference counting for direct PUTs beyond that registry, so without it
+GC would have no way to distinguish a standalone backup you still need
+from truly orphaned dataset history — this is why "no GC" and "no
+deletion API" were listed as one limitation for as long as they were: the
+first wasn't safe to build without the second.
+
+Two extra guards worth understanding before turning on `--gc-interval` in
+production:
+
+- **A grace period (`--min-age-secs`, default 3600).** A blob younger
+  than this is never reclaimed, live-set or not. `gc` doesn't coordinate
+  with a running node in any way — a multi-gigabyte PUT or
+  `dataset-publish` writes several chunk blobs to disk *before* the root
+  blob that makes them reachable even exists (see "Object chunking &
+  streaming"), and the direct-PUT registry entry is only written after
+  that. A sweep landing inside that window would see a chunk that looks
+  orphaned and isn't. Aging every blob out by its own mtime before it's
+  sweep-eligible closes that race without needing any actual locking
+  between `gc` and `run`.
+- **It only knows about datasets this node has already synced.** `gc`
+  reads `cluster.toml` and each dataset's local `manifest.toml` directly
+  off disk — the same files a `run`ning node on this data-dir would have
+  loaded — not a network round-trip. If this node hasn't picked up a
+  dataset's latest version yet, `gc` protects whatever *local* version it
+  does know about (never less safe than that), it just might not reclaim
+  as much as a fully-synced node's `gc` run would.
+
+`--dry-run` runs the identical scan and prints identical stats without
+deleting anything — always worth running once against a real data
+directory before trusting `--gc-interval` unattended.
+
 ## CLI reference
 
 ```
@@ -426,14 +514,26 @@ rym-storage dataset-watch --data-dir DIR --name NAME
 
 rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]
                  [--api-listen 127.0.0.1:8787] [--api-token TOKEN]
+                 [--gc-interval SECS] [--gc-min-age-secs 3600]
+                 [--tls-cert PATH --tls-key PATH | --tls-self-signed
+                  [--tls-self-signed-host NAME ...]]
     Starts the node: libp2p swarm (dials configured peers, serves blob
     + config-sync + dataset-sync protocols) and the HTTP API. --api-token
-    is required unless RYM_API_TOKEN is set in the environment.
+    is required unless RYM_API_TOKEN is set in the environment. --gc-interval
+    is opt-in (absent = disabled, the default, unchanged from before GC
+    existed) — set it to run a GC sweep automatically on that cadence
+    instead of needing a cron job calling the standalone `gc` subcommand;
+    see "Garbage collection" below either way before turning it on. TLS is
+    also opt-in (absent = plain HTTP, logged as a warning at startup) —
+    bring a cert/key pair, or use --tls-self-signed to generate and reuse
+    one automatically; see "TLS" in the Security model section for the
+    tradeoff between the two before choosing.
 
 rym-storage deploy --data-dir DIR --deploy-ip IP --remote-path DIR
                     [--ssh-user USER] [--ssh-port 22]
                     [--listen-port 4001] [--api-port 8787]
                     [--api-token TOKEN] [--self-addr MULTIADDR]
+                    [--tls-self-signed]
     Requires admin.key, like add-peer — this collapses join + add-peer +
     getting the binary onto a new machine into one step, run from the
     admin's own machine. Generates a fresh node identity for the new node
@@ -442,8 +542,24 @@ rym-storage deploy --data-dir DIR --deploy-ip IP --remote-path DIR
     that identity + the signed config + the current binary + a start.sh
     to IP:DIR over ssh/scp. The local config is only updated once the
     copy actually succeeds — a failed deploy leaves nothing new
-    registered, so a retry starts clean. See "Deploying a new node"
-    below.
+    registered, so a retry starts clean. --tls-self-signed bakes
+    --tls-self-signed into the generated start.sh — worth defaulting to
+    for a real remote host (see "TLS" in Security model). See "Deploying a
+    new node" below.
+
+rym-storage gc --data-dir DIR [--dry-run] [--min-age-secs 3600]
+    Reclaims blobs nothing references any more — superseded content from a
+    dataset's previous manifest version(s), specifically. Never touches a
+    blob PUT directly via the HTTP API unless it's since been DELETEd (see
+    HTTP API reference) — those are tracked separately (see
+    `gc::RootRegistry`) and kept forever until then. A blob younger than
+    --min-age-secs is never reclaimed regardless of whether it's
+    referenced, so a concurrent in-flight PUT or dataset-publish on a
+    `run`ning node can't have its not-yet-referenced blobs swept out from
+    under it — see "Garbage collection" below for why this matters.
+    --dry-run reports what would happen without deleting anything. `run`
+    also has an opt-in `--gc-interval` flag to do this automatically
+    instead of needing a cron job.
 ```
 
 ### Bringing up a 2-node cluster
@@ -493,13 +609,15 @@ machine — nothing else has to be pre-installed or pre-configured there:
 rym-storage deploy --data-dir ./node-a \
     --deploy-ip 10.0.0.7 --remote-path /opt/rym-storage \
     --ssh-user ubuntu --listen-port 4001 --api-port 8787 \
-    --self-addr /ip4/10.0.0.1/tcp/4001
+    --self-addr /ip4/10.0.0.1/tcp/4001 --tls-self-signed
 ```
 
 This mints a node identity for the new node, adds it to node A's cluster
 config (bumping and re-signing it, same as `add-peer`), then copies the
 identity, that signed config, the currently-running `rym-storage` binary,
-and a generated `start.sh` (with a random `--api-token` baked in) to
+and a generated `start.sh` (with a random `--api-token` baked in, and
+`--tls-self-signed` if you passed it here — the remote node generates and
+reuses its own cert on first start, nothing more to ship for it) to
 `ubuntu@10.0.0.7:/opt/rym-storage`. The command prints the exact `ssh ...
 start.sh` line to run next. Once started, the new node comes up already a
 full cluster member — no `join`/`add-peer` needed on that end — and begins
@@ -542,6 +660,21 @@ Local-only existence check, no network fan-out.
 ```
 → 200 present locally
 → 404 not present locally (may still exist on a peer — use GET to find out)
+```
+
+### `DELETE /v1/objects/:hash`
+Unregisters `hash` from the "keep forever" list a successful PUT put it
+on (see "Garbage collection") — it does **not** free any disk space
+itself. The blob is actually reclaimed the next time `gc` runs, and only
+once nothing else (e.g. a dataset manifest) still references it and it's
+aged past GC's grace period. A hash that was never PUT directly on this
+node (or was, but has already been deleted) 404s — there's nothing to
+unregister.
+```
+→ 204 unregistered — will become GC-eligible, not deleted yet
+→ 400 malformed hash
+→ 401 missing/bad token
+→ 404 not a directly-PUT object on this node, or already deleted
 ```
 
 ### `GET /v1/datasets`
@@ -592,17 +725,25 @@ Roughly in priority order if you're picking this back up:
    object exists only on a peer you're not connected to (but is in your
    config), it won't be found. Could extend to dial-then-try for peers
    in `cfg.peers` that aren't yet connected.
-4. **No object deletion/GC.** Blobs accumulate forever. Fine for now,
-   won't be eventually — and chunking (see "Object chunking & streaming")
-   makes this a bit more pressing than it used to be: a large object is
-   now several blobs (root + chunks) instead of one, and every node that
-   ever cross-node `GET`s that object caches a full copy of all of them
-   locally, so the same backup can end up stored many times over across
-   the cluster with nothing yet cleaning any of it up.
-5. **No automated test suite.** Everything under "Status" above has been
-   verified by hand, repeatedly, but there's no `cargo test` codifying
-   any of it yet — regressions would currently only surface by re-running
-   the manual walkthroughs.
+4. ~~**No object deletion/GC.**~~ Fixed: `DELETE /v1/objects/:hash` plus
+   the `gc` subcommand (or `run --gc-interval` to do it automatically) —
+   see "Garbage collection". Deliberately conservative rather than
+   complete: GC only ever reclaims a dataset's superseded blobs, never a
+   direct PUT unless it's been explicitly `DELETE`d first, since there was
+   never any reference tracking for direct PUTs to safely reclaim them
+   automatically. That's real coverage for the case chunking made more
+   pressing (a dataset republish leaving old root+chunk blobs behind on
+   every node that ever fetched them), not a general "nothing accumulates
+   ever" guarantee — a direct PUT you never explicitly delete still lives
+   forever, same as before this existed.
+5. ~~**No automated test suite.**~~ Fixed: `cargo test` now runs 38 unit
+   tests (encryption/tamper-detection, chunk envelope + exact-boundary
+   chunking, config/manifest signature verification, path-traversal
+   rejection, GC live-set selection, arg parsing) plus 3 black-box
+   integration tests that spawn the real binary and drive it over the
+   actual HTTP API/CLI — see "Testing". Codifies the highest-risk paths
+   from the manual walkthroughs above, not all of them; growing it further
+   as new behavior gets added is still worthwhile, not "done."
 6. **`ClusterConfig` uses TOML for its signable byte representation**
    (see the comment in `config.rs::signable_bytes`) — stable enough
    within this codebase but not a canonical encoding; don't reuse the
@@ -619,13 +760,13 @@ Roughly in priority order if you're picking this back up:
    for that entry in the meantime, so it's visible, just not
    self-healing on its own schedule. A dedicated retry-with-backoff loop
    would close this.
-8. **No retention/GC for old dataset *blob* versions.** Materialization
-   itself stays in sync with the current manifest (a file dropped from a
-   later publish is pruned from `datasets-materialized/`, not left
-   behind — see "Dataset replication"), but the underlying blobs from
-   every past version remain in the content-addressed store forever, on
-   every node that ever fetched them (see #4 above) — this is the same
-   "no GC" gap, just also reachable via datasets now, not only direct PUTs.
+8. ~~**No retention/GC for old dataset *blob* versions.**~~ Fixed by the
+   same GC work as #4 — this was really the same gap, just specifically
+   about datasets. Materialization already kept `datasets-materialized/`
+   in sync with the current manifest (a file dropped from a later publish
+   was pruned, not left behind); now the underlying blobs from superseded
+   versions are reclaimed too, on every node that fetched them, once `gc`
+   runs — see "Garbage collection".
 9. **`deploy` ships the literal running binary, not a build.** It works
    as long as the target machine matches the admin machine's OS/CPU
    architecture (the common case: a fleet of same-arch Linux boxes). It
@@ -633,6 +774,42 @@ Roughly in priority order if you're picking this back up:
    — cross-compile the binary for the target first and run `deploy` from
    somewhere that binary itself runs (there's no `--binary PATH` override
    yet to substitute a different build without doing that).
+
+## Testing
+
+```bash
+cargo test
+```
+
+Runs both suites:
+
+- **Unit tests**, `#[cfg(test)] mod tests` inside the relevant source file
+  (`storage.rs`, `config.rs`, `watch.rs`, `deploy.rs`, `gc.rs`, and a
+  `safe_materialize_path_tests`/`arg_parsing_tests` module in `main.rs`) —
+  fast, in-process, no network or spawned processes. Focused on
+  correctness of pure logic and on the security-relevant properties that
+  matter most here: a tampered or wrong-key ciphertext must fail to
+  decrypt, a config/manifest signed by the wrong key must fail to verify,
+  a manifest entry path must not be able to traverse outside
+  `datasets-materialized/`, and GC's live-set selection must never mark a
+  direct PUT or the current dataset content as reclaimable.
+- **Integration tests**, `tests/integration.rs` — spawns the actual
+  compiled `rym-storage` binary (one or two nodes, on ephemeral loopback
+  ports so tests are safe to run concurrently) and drives it exactly the
+  way an operator would: `curl` against the real HTTP API, the real CLI
+  for `init`/`join`/`add-peer`/`dataset-publish`/`gc`. Requires `curl` on
+  `PATH` (test-only — the shipped binary never uses it). Covers a
+  single-node PUT/GET/HEAD/DELETE round-trip, two-node dataset
+  replication with automatic materialization and `/v1/datasets` health
+  reporting, and — the test most worth reading if you're changing GC — a
+  full run through PUT, publish-supersede-publish, and `gc`, asserting
+  the superseded blob is gone, the current dataset blob and the direct
+  PUT both survive, and the current content is still correctly fetchable
+  afterward.
+
+Both suites are fast (a couple seconds total); the integration suite is
+what would catch a regression in the exact scenarios "Status" above was
+manually verified against, without needing to re-run them by hand.
 
 ## Building
 

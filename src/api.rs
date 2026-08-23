@@ -9,13 +9,28 @@
 //!   POST   /v1/objects            body: raw bytes  -> { hash }
 //!   GET    /v1/objects/:hash                        -> raw bytes
 //!   HEAD   /v1/objects/:hash                         -> 200/404, local-only check
+//!   DELETE /v1/objects/:hash                         -> 204/404, see below
 //!   GET    /v1/datasets                              -> [DatasetStatus] for every known dataset
 //!   GET    /v1/datasets/:name                        -> DatasetStatus, sync/materialization health
 //!   GET    /healthz                                  -> 200 OK
 //!
+//! DELETE doesn't free any disk space itself — it only unregisters the hash
+//! from `gc::RootRegistry`, the "keep this direct PUT forever" list that
+//! protects standalone objects (ones no dataset manifest references) from
+//! garbage collection. The blob is actually reclaimed the next time `gc`
+//! runs (see main.rs's `--gc-interval`, or the standalone `gc` subcommand),
+//! and only once nothing else still references it and it's aged past GC's
+//! grace period.
+//!
 //! Auth: a single bearer token (see `ApiConfig::token`) checked on every
 //! /v1/* route. This is deliberately simple — swap for per-client tokens
 //! or mTLS in front of this if sigs.au needs multi-tenant isolation later.
+//!
+//! Transport: plain HTTP by default (`serve`), or HTTPS (`serve_tls`) if
+//! `run` was given `--tls-cert`/`--tls-key` or `--tls-self-signed` — see
+//! `tls.rs` and the README's "TLS" section for the self-signed caveat
+//! (protects confidentiality against passive observation; doesn't
+//! authenticate the server to a client that doesn't pin the cert).
 //!
 //! Both PUT and GET stream rather than buffer a whole object in memory:
 //! PUT spools the incoming body straight to a temp file on disk as it
@@ -78,6 +93,16 @@ pub enum ApiCommand {
     },
     /// Local-only existence check (no network fan-out) — used by HEAD.
     HasObjectLocal {
+        hash: [u8; 32],
+        reply: oneshot::Sender<bool>,
+    },
+    /// Unregister `hash` as a directly-PUT root (see `gc::RootRegistry`),
+    /// making it eligible for reclamation on the next `gc` sweep once
+    /// nothing else (e.g. a dataset manifest) references it and it's aged
+    /// past the grace period — does NOT delete anything itself. `reply`
+    /// carries whether it was actually registered (false if this hash was
+    /// never PUT directly, or was already deleted).
+    DeleteObject {
         hash: [u8; 32],
         reply: oneshot::Sender<bool>,
     },
@@ -348,6 +373,34 @@ async fn get_object(
     }
 }
 
+async fn delete_object(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(hash_hex): Path<String>,
+) -> impl IntoResponse {
+    if !check_auth(&headers, &state.token) {
+        return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
+    }
+    let hash = match parse_hash(&hash_hex) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    let (reply, rx) = oneshot::channel();
+    if state
+        .cmd_tx
+        .send(ApiCommand::DeleteObject { hash, reply })
+        .await
+        .is_err()
+    {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
+    }
+    match rx.await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => err(StatusCode::NOT_FOUND, "not a directly-PUT object on this node (or already deleted)").into_response(),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
+    }
+}
+
 async fn head_object(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -427,7 +480,7 @@ pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/objects", post(put_object))
-        .route("/v1/objects/:hash", get(get_object).head(head_object))
+        .route("/v1/objects/:hash", get(get_object).head(head_object).delete(delete_object))
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/:name", get(dataset_status))
         // No size cap on objects stored through this API (see PutObject) —
@@ -437,12 +490,41 @@ pub fn router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-/// Bind and serve. Call this as its own tokio task from main.rs alongside
-/// the swarm event loop.
+/// Bind and serve plain HTTP. Call this as its own tokio task from main.rs
+/// alongside the swarm event loop.
 pub async fn serve(addr: std::net::SocketAddr, state: ApiState) -> anyhow::Result<()> {
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "HTTP API listening");
+    tracing::info!(%addr, "HTTP API listening (no TLS)");
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Bind and serve HTTPS, using the cert/key PEM files at `cert_path`/
+/// `key_path` — either brought by the operator or generated by
+/// `tls::ensure_self_signed`, this function doesn't care which (see
+/// `tls.rs` for the distinction that actually matters). Same task/error
+/// handling shape as `serve`, just terminating TLS first.
+pub async fn serve_tls(
+    addr: std::net::SocketAddr,
+    state: ApiState,
+    cert_path: std::path::PathBuf,
+    key_path: std::path::PathBuf,
+) -> anyhow::Result<()> {
+    // rustls 0.23 needs a process-level crypto provider installed before
+    // building any TLS config when built without a default one (see
+    // Cargo.toml — "ring" chosen explicitly over the default "aws-lc-rs" to
+    // avoid a cmake build-time dependency). Idempotent: an Err here just
+    // means something already installed one, which is exactly as good.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let app = router(state);
+    let config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_path, &key_path)
+        .await
+        .map_err(|e| anyhow::anyhow!("loading TLS cert/key ({}, {}): {e}", cert_path.display(), key_path.display()))?;
+    tracing::info!(%addr, cert = %cert_path.display(), "HTTPS API listening");
+    axum_server::bind_rustls(addr, config)
+        .serve(app.into_make_service())
+        .await?;
     Ok(())
 }

@@ -388,3 +388,110 @@ pub async fn cmd_dataset_watch(args: &[String]) -> Result<()> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rym-watch-test-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn glob_match_cases() {
+        assert!(glob_match("node_modules", "node_modules"));
+        assert!(!glob_match("node_modules", "node_modules_backup"));
+
+        assert!(glob_match("*.log", "app.log"));
+        assert!(!glob_match("*.log", "app.log.gz"));
+
+        assert!(glob_match(".cache*", ".cache-v2"));
+        assert!(!glob_match(".cache*", "not-cache"));
+
+        assert!(glob_match("*tmp*", "some-tmp-dir"));
+        assert!(!glob_match("*tmp*", "permanent"));
+    }
+
+    #[test]
+    fn should_ignore_defaults_and_extra_patterns() {
+        assert!(should_ignore("node_modules", &[]));
+        assert!(should_ignore(".git", &[]));
+        assert!(!should_ignore("src", &[]));
+
+        let extra = vec!["*.log".to_string()];
+        assert!(should_ignore("debug.log", &extra));
+        assert!(!should_ignore("debug.txt", &extra));
+    }
+
+    #[test]
+    fn looks_like_sqlite_by_extension() {
+        assert!(looks_like_sqlite(Path::new("sigsau.db")));
+        assert!(looks_like_sqlite(Path::new("app.SQLITE3")));
+        assert!(!looks_like_sqlite(Path::new("backup.tar.zst")));
+        assert!(!looks_like_sqlite(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn walk_dir_skips_ignored_and_detects_sqlite() {
+        let dir = temp_dir("walk");
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("node_modules/pkg.json"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/data.db"), b"sqlite-ish").unwrap();
+        std::fs::write(dir.join("keep.txt"), b"hello").unwrap();
+
+        let mut out = Vec::new();
+        walk_dir(&dir, "", &[], &mut out).unwrap();
+        let rel_paths: std::collections::HashSet<_> = out.iter().map(|f| f.rel_path.as_str()).collect();
+
+        assert!(!rel_paths.contains("node_modules/pkg.json"), "node_modules should be skipped by default");
+        assert!(rel_paths.contains("sub/data.db"));
+        assert!(rel_paths.contains("keep.txt"));
+
+        let db_entry = out.iter().find(|f| f.rel_path == "sub/data.db").unwrap();
+        assert!(db_entry.sqlite);
+        let txt_entry = out.iter().find(|f| f.rel_path == "keep.txt").unwrap();
+        assert!(!txt_entry.sqlite);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parse_pair_splits_local_and_rel() {
+        assert_eq!(parse_pair("/a/b:c/d", "--file").unwrap(), ("/a/b".to_string(), "c/d".to_string()));
+        assert!(parse_pair("no-colon", "--file").is_err());
+    }
+
+    #[test]
+    fn publish_dataset_version_bumps_and_signs() {
+        let dir = temp_dir("publish");
+        let store = BlobStore::new(dir.join("blobs")).unwrap();
+        let object_key = [1u8; 32];
+        let writer_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let writer_verify_hex = hex::encode(writer_key.verifying_key().to_bytes());
+        let manifest_path = dir.join("manifest.toml");
+
+        let src = dir.join("a.txt");
+        std::fs::write(&src, b"first version").unwrap();
+        let m1 = publish_dataset_version(&store, &object_key, &writer_key, &manifest_path, "ds", &[(src.clone(), "a.txt".into())]).unwrap();
+        assert_eq!(m1.version, 1);
+        m1.verify(&writer_verify_hex).unwrap();
+
+        std::fs::write(&src, b"second version, different content").unwrap();
+        let m2 = publish_dataset_version(&store, &object_key, &writer_key, &manifest_path, "ds", &[(src.clone(), "a.txt".into())]).unwrap();
+        assert_eq!(m2.version, 2);
+        assert_ne!(m1.entries[0].hash, m2.entries[0].hash, "different content must hash differently");
+
+        // Loading from disk should reflect the latest publish, not the first.
+        let loaded = DatasetManifest::load(&manifest_path).unwrap();
+        assert_eq!(loaded.version, 2);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

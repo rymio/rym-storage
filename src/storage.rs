@@ -45,6 +45,49 @@ impl BlobStore {
     pub fn has(&self, hash: &[u8; 32]) -> bool {
         self.path_for(hash).exists()
     }
+
+    /// Every blob hash currently on disk — the sweep side of mark-and-sweep
+    /// GC (see `gc.rs`). Filenames are exactly `hex::encode(hash)` (see
+    /// `path_for`), so anything that doesn't parse as one is silently
+    /// skipped rather than treated as a blob (e.g. a stray file dropped in
+    /// by hand).
+    pub fn list_hashes(&self) -> Result<Vec<[u8; 32]>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            let Ok(bytes) = hex::decode(&name) else { continue };
+            let Ok(hash) = bytes.try_into() else { continue };
+            out.push(hash);
+        }
+        Ok(out)
+    }
+
+    /// Size and last-modified time of a blob, if present — GC uses the mtime
+    /// as a grace-period guard (see `gc.rs::sweep`) so a blob written by an
+    /// in-flight PUT/publish can't be swept before whatever's writing it has
+    /// had a chance to register it as reachable.
+    pub fn blob_meta(&self, hash: &[u8; 32]) -> Result<Option<(u64, std::time::SystemTime)>> {
+        match std::fs::metadata(self.path_for(hash)) {
+            Ok(m) => Ok(Some((m.len(), m.modified()?))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Delete a blob. Idempotent — removing an already-absent blob is not
+    /// an error, since GC and a concurrent fetch racing to conclude the same
+    /// blob is unneeded is a normal outcome, not a bug.
+    pub fn remove(&self, hash: &[u8; 32]) -> Result<()> {
+        match std::fs::remove_file(self.path_for(hash)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// Encrypt `plaintext` under `key` (the cluster/sync-group symmetric key —
@@ -250,5 +293,143 @@ pub fn seal_and_store(store: &BlobStore, key: &[u8; 32], path: &Path, size: u64)
     store.put_ciphertext(&root_ct)
 }
 
-#[allow(dead_code)]
-fn _touch(_: &Path) {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rym-storage-test-{name}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn encrypt_decrypt_roundtrip() {
+        let key = [3u8; 32];
+        let plaintext = b"round trip me".to_vec();
+        let sealed = encrypt_object(&key, &plaintext).unwrap();
+        assert_eq!(decrypt_object(&key, &sealed).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn decrypt_rejects_tampered_ciphertext() {
+        let key = [4u8; 32];
+        let mut sealed = encrypt_object(&key, b"secret").unwrap();
+        let last = sealed.len() - 1;
+        sealed[last] ^= 0xFF; // flip a bit in the AEAD tag/ciphertext
+        assert!(decrypt_object(&key, &sealed).is_err());
+    }
+
+    #[test]
+    fn decrypt_rejects_wrong_key() {
+        let sealed = encrypt_object(&[5u8; 32], b"secret").unwrap();
+        assert!(decrypt_object(&[6u8; 32], &sealed).is_err());
+    }
+
+    #[test]
+    fn envelope_roundtrip_inline_and_chunked() {
+        let inline = Envelope::Inline(vec![1, 2, 3]);
+        match decode_envelope(&encode_envelope(&inline)).unwrap() {
+            Envelope::Inline(v) => assert_eq!(v, vec![1, 2, 3]),
+            _ => panic!("expected Inline"),
+        }
+
+        let chunked = Envelope::Chunked { total_size: 9_000_000, chunk_hashes: vec![[7u8; 32], [8u8; 32]] };
+        match decode_envelope(&encode_envelope(&chunked)).unwrap() {
+            Envelope::Chunked { total_size, chunk_hashes } => {
+                assert_eq!(total_size, 9_000_000);
+                assert_eq!(chunk_hashes, vec![[7u8; 32], [8u8; 32]]);
+            }
+            _ => panic!("expected Chunked"),
+        }
+    }
+
+    #[test]
+    fn decode_envelope_rejects_truncated_and_unknown_tag() {
+        assert!(decode_envelope(&[]).is_err());
+        assert!(decode_envelope(&[9]).is_err()); // unknown tag
+        assert!(decode_envelope(&[1, 0, 0]).is_err()); // tag 1 (Chunked) but truncated
+    }
+
+    #[test]
+    fn seal_and_materialize_roundtrip_small_object() {
+        let dir = temp_dir("small");
+        let store = BlobStore::new(dir.join("blobs")).unwrap();
+        let key = [1u8; 32];
+
+        let src = dir.join("src.txt");
+        let content = b"a small object well under the chunk size";
+        std::fs::write(&src, content).unwrap();
+
+        let hash = seal_and_store(&store, &key, &src, content.len() as u64).unwrap();
+        match read_root_envelope(&store, &key, &hash).unwrap().unwrap() {
+            Envelope::Inline(_) => {}
+            Envelope::Chunked { .. } => panic!("small object should be stored Inline"),
+        }
+
+        let dest = dir.join("restored.txt");
+        materialize_to_path(&store, &key, &hash, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), content);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The whole point of chunking (see `CHUNK_SIZE`'s doc comment): an
+    /// object bigger than one chunk must round-trip byte-for-byte through
+    /// seal_and_store -> materialize_to_path, landing on an exact chunk
+    /// boundary being the trickiest case (off-by-one in the "was that the
+    /// last chunk" check would corrupt or truncate the object).
+    #[test]
+    fn seal_and_materialize_roundtrip_chunked_object_on_exact_boundary() {
+        let dir = temp_dir("chunked");
+        let store = BlobStore::new(dir.join("blobs")).unwrap();
+        let key = [2u8; 32];
+
+        let size = CHUNK_SIZE * 2; // exactly two chunks, no remainder
+        let mut content = vec![0u8; size];
+        for (i, b) in content.iter_mut().enumerate() {
+            *b = (i % 251) as u8; // cheap deterministic non-uniform pattern
+        }
+        let src = dir.join("src.bin");
+        std::fs::write(&src, &content).unwrap();
+
+        let hash = seal_and_store(&store, &key, &src, size as u64).unwrap();
+        match read_root_envelope(&store, &key, &hash).unwrap().unwrap() {
+            Envelope::Chunked { total_size, chunk_hashes } => {
+                assert_eq!(total_size, size as u64);
+                assert_eq!(chunk_hashes.len(), 2);
+            }
+            Envelope::Inline(_) => panic!("large object should be stored Chunked"),
+        }
+
+        let dest = dir.join("restored.bin");
+        materialize_to_path(&store, &key, &hash, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), content);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn blob_store_list_meta_remove() {
+        let dir = temp_dir("blobstore");
+        let store = BlobStore::new(dir.join("blobs")).unwrap();
+        let hash = store.put_ciphertext(b"some ciphertext bytes").unwrap();
+
+        assert!(store.has(&hash));
+        assert_eq!(store.list_hashes().unwrap(), vec![hash]);
+        let (size, _mtime) = store.blob_meta(&hash).unwrap().unwrap();
+        assert_eq!(size, "some ciphertext bytes".len() as u64);
+
+        store.remove(&hash).unwrap();
+        assert!(!store.has(&hash));
+        assert!(store.list_hashes().unwrap().is_empty());
+        assert!(store.blob_meta(&hash).unwrap().is_none());
+        store.remove(&hash).unwrap(); // idempotent, not an error
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
