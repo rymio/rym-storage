@@ -5,8 +5,10 @@ mod deploy;
 mod fsutil;
 mod gc;
 mod identity;
+mod keys;
 mod metrics;
 mod protocol;
+mod replication;
 mod storage;
 mod tls;
 mod watch;
@@ -27,14 +29,22 @@ use libp2p::{
 };
 use protocol::{
     BlobRequest, BlobResponse, ConfigSyncRequest, ConfigSyncResponse, DatasetSyncRequest,
-    DatasetSyncResponse,
+    DatasetSyncResponse, KeySyncRequest, KeySyncResponse, ReplicateRequest, ReplicateResponse,
 };
+use replication::{Internal, Replicator};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
-const BLOB_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/blob/1.0.0");
+/// 2.0.0 sends blobs as byte strings; a 1.0.0 node can't read them.
+const BLOB_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/blob/2.0.0");
+const REPLICATE_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/replicate/1.0.0");
+const KEY_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/key-sync/1.0.0");
+
+/// How long a node may take to pull and store a whole object before the write
+/// stops counting on it.
+const REPLICATE_TIMEOUT: Duration = Duration::from_secs(45);
 const CONFIG_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/config-sync/1.0.0");
 const DATASET_SYNC_PROTOCOL: StreamProtocol = StreamProtocol::new("/rym-storage/dataset-sync/1.0.0");
 
@@ -57,7 +67,12 @@ struct RymBehaviour {
     blobs: request_response::cbor::Behaviour<BlobRequest, BlobResponse>,
     config_sync: request_response::cbor::Behaviour<ConfigSyncRequest, ConfigSyncResponse>,
     dataset_sync: request_response::cbor::Behaviour<DatasetSyncRequest, DatasetSyncResponse>,
+    replicate: request_response::cbor::Behaviour<ReplicateRequest, ReplicateResponse>,
+    key_sync: request_response::cbor::Behaviour<KeySyncRequest, KeySyncResponse>,
 }
+
+/// Blob fetches in flight, by the id libp2p gave the request.
+type PendingGets = HashMap<OutboundRequestId, PendingGet>;
 
 pub(crate) struct Paths {
     pub(crate) root: PathBuf,
@@ -75,6 +90,8 @@ pub(crate) struct Paths {
     /// This is what stops garbage collection from reclaiming a standalone
     /// object nothing else (no dataset manifest) points at.
     pub(crate) object_roots_dir: PathBuf,
+    /// Records of the replicated `/v1/keys` store — see `keys.rs`.
+    pub(crate) keys_dir: PathBuf,
     /// Where `--tls-self-signed` generates (once) and reuses this node's
     /// self-signed HTTPS certificate + key — see `tls::ensure_self_signed`.
     /// Unused when `run` is given `--tls-cert`/`--tls-key` (an
@@ -98,6 +115,7 @@ impl Paths {
             blobs_dir: root.join("blobs"),
             tmp_uploads_dir: root.join("tmp-uploads"),
             object_roots_dir: root.join("object-roots"),
+            keys_dir: root.join("keys"),
             tls_dir: root.join("tls"),
             materialized_dir: root.join("datasets-materialized"),
             root,
@@ -143,6 +161,9 @@ fn print_usage() {
          --self-addr registers THIS node's own dialable address the first time it's\n      \
          missing from the peer list — without it, a newly-added peer has no way to\n      \
          dial back to this node after its own restart.\n\n  \
+         rym-storage remove-peer --data-dir DIR --peer-id ID\n      \
+         Requires admin.key. Removes a member; the others disconnect it and refuse it\n      \
+         from then on. It keeps the object key and whatever is already on its disk.\n\n  \
          rym-storage admin-rotate --data-dir DIR\n      \
          Requires admin.key. Generates a fresh admin key, has the OLD key sign a\n      \
          rotation proof for it, bumps + saves the config. Propagates to every other\n      \
@@ -189,6 +210,7 @@ fn print_usage() {
          rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]\n      \
          [--api-listen 127.0.0.1:8787] [--api-token TOKEN]\n      \
          [--gc-interval SECS] [--gc-min-age-secs 3600]\n      \
+         [--min-copies N] [--scrub-interval 86400]\n      \
          [--tls-cert PATH --tls-key PATH | --tls-self-signed\n      \
          [--tls-self-signed-host NAME ...]]\n      \
          Start the node: listen, dial every peer in the config, serve blobs and\n      \
@@ -196,7 +218,10 @@ fn print_usage() {
          apps like sigs.au can call to store/fetch objects. --api-token is required\n      \
          unless RYM_API_TOKEN is set in the environment; there is no default.\n      \
          --gc-interval is opt-in (absent = disabled) — runs a gc sweep on that cadence\n      \
-         (see the gc subcommand below). TLS is also opt-in (absent = plain HTTP,\n      \
+         (see the gc subcommand below). --min-copies is how many servers must hold a\n      \
+         /v1/keys write before it is confirmed (default: a majority).\n      \
+         --scrub-interval is how often stored objects are checked for damage and\n      \
+         repaired from another server (0 = never). TLS is also opt-in (absent = plain HTTP,\n      \
          logged as a warning at startup) — bring a cert/key pair, or use\n      \
          --tls-self-signed to generate and reuse one automatically (see README's\n      \
          Security model / TLS section for the tradeoff between the two).\n\n  \
@@ -237,6 +262,7 @@ async fn main() -> Result<()> {
         "init" => cmd_init(&args)?,
         "join" => cmd_join(&args)?,
         "add-peer" => cmd_add_peer(&args)?,
+        "remove-peer" => cmd_remove_peer(&args)?,
         "admin-rotate" => cmd_admin_rotate(&args)?,
         "admin-force-trust" => cmd_admin_force_trust(&args)?,
         "dataset-init" => cmd_dataset_init(&args)?,
@@ -362,7 +388,9 @@ fn cmd_join(args: &[String]) -> Result<()> {
         admin_verify_key_hex,
         peers: Vec::new(),
         datasets: Vec::new(),
+        members_only: false,
         signature_hex: None,
+        admin_rotations: Vec::new(),
         rotation_hex: None,
     };
     cfg.save(&paths.config)?;
@@ -443,6 +471,46 @@ fn cmd_add_peer(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Take a server out of the cluster for good. Every other node then refuses
+/// it, and any other server not in the list, even though it still holds the
+/// swarm key.
+fn cmd_remove_peer(args: &[String]) -> Result<()> {
+    let data_dir = arg_value(args, "--data-dir", None)?;
+    let peer_id = arg_value(args, "--peer-id", None)?;
+    let paths = Paths::new(&data_dir);
+    if !paths.admin_key.exists() {
+        return Err(anyhow!("remove-peer requires admin.key — run it on the admin's machine"));
+    }
+    let admin_key = identity::load_or_generate_signing_key(&paths.admin_key)?;
+    let local = PeerId::from(identity::load_or_generate_node_key(&paths.node_key)?.public()).to_string();
+    let mut cfg = ClusterConfig::load(&paths.config)?;
+    cfg.verify().context("existing config's signature doesn't verify — refusing to build on it")?;
+
+    if peer_id == local {
+        return Err(anyhow!("that is this node — remove it from another machine that holds admin.key"));
+    }
+    if !cfg.peers.iter().any(|p| p.peer_id == peer_id) {
+        return Err(anyhow!("peer {peer_id} is not in the config"));
+    }
+    if !cfg.peers.iter().any(|p| p.peer_id == local) {
+        // From here on only listed servers are accepted, so an unlisted
+        // admin node would lock itself out.
+        let addr = arg_value(args, "--self-addr", None)
+            .context("this node isn't in the peer list; pass --self-addr <its dialable multiaddr>")?;
+        cfg.peers.push(PeerEntry { peer_id: local, addr });
+    }
+    cfg.peers.retain(|p| p.peer_id != peer_id);
+    cfg.members_only = true;
+    cfg.version += 1;
+    cfg.sign(&admin_key);
+    cfg.save(&paths.config)?;
+
+    println!("Removed peer {peer_id}, config now at version {}.", cfg.version);
+    println!("The cluster now accepts only the {} listed server(s).", cfg.peers.len());
+    println!("⚠ The removed server still has the object key and whatever was on its disk.");
+    Ok(())
+}
+
 /// Rename an existing `admin.key` aside (owner-only, same permissions
 /// carried over) rather than deleting it outright — a safety net for the
 /// legitimate-operator case (undo, audit trail), not a claim that it's
@@ -465,7 +533,7 @@ fn backup_existing_admin_key(paths: &Paths) -> Result<Option<PathBuf>> {
 
 /// Planned admin-key rotation: run from the node that already holds the
 /// CURRENT admin.key. Generates a fresh key, has the old key sign a
-/// rotation proof for it (see `config::sign_admin_rotation`), and saves a
+/// rotation proof for it (see `ClusterConfig::rotate_admin`), and saves a
 /// new config carrying both — every other node adopts it automatically via
 /// ordinary config-sync (see `ClusterConfig::merge_incoming`'s rotation
 /// branch), no manual per-node action needed. This is the case where "a
@@ -487,19 +555,15 @@ fn cmd_admin_rotate(args: &[String]) -> Result<()> {
     let new_admin_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     let new_verify_key_hex = hex::encode(new_admin_key.verifying_key().to_bytes());
     let old_verify_key_hex = hex::encode(old_admin_key.verifying_key().to_bytes());
-    let new_version = cfg.version + 1;
 
-    cfg.rotation_hex = Some(config::sign_admin_rotation(&old_admin_key, new_version, &new_verify_key_hex));
-    cfg.admin_verify_key_hex = new_verify_key_hex.clone();
-    cfg.version = new_version;
-    cfg.sign(&new_admin_key);
+    cfg.rotate_admin(&old_admin_key, &new_admin_key);
     cfg.save(&paths.config)?;
 
     let backup = backup_existing_admin_key(&paths)?;
     crate::fsutil::write_private_atomic(&paths.admin_key, &new_admin_key.to_bytes())
         .with_context(|| format!("writing new admin key to {}", paths.admin_key.display()))?;
 
-    println!("Rotated admin key. Cluster config now at version {new_version}.");
+    println!("Rotated admin key. Cluster config now at version {}.", cfg.version);
     println!("  old admin-verify-key: {old_verify_key_hex}");
     println!("  new admin-verify-key: {new_verify_key_hex}");
     if let Some(p) = backup {
@@ -578,6 +642,7 @@ fn cmd_admin_force_trust(args: &[String]) -> Result<()> {
     };
 
     cfg.admin_verify_key_hex = new_verify_key_hex.clone();
+    cfg.admin_rotations.clear();
     cfg.rotation_hex = None; // no valid rotation proof is possible on this path — see doc comment above
     cfg.signature_hex = None;
     if holds_new_key {
@@ -751,6 +816,13 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     let gc_min_age_secs: u64 = arg_value(args, "--gc-min-age-secs", Some("3600"))?
         .parse()
         .context("--gc-min-age-secs must be a non-negative integer")?;
+    let min_copies: Option<usize> = match arg_value(args, "--min-copies", None) {
+        Ok(v) => Some(v.parse().ok().filter(|n| *n > 0).context("--min-copies must be a positive integer")?),
+        Err(_) => None,
+    };
+    let scrub_interval_secs: u64 = arg_value(args, "--scrub-interval", Some("86400"))?
+        .parse()
+        .context("--scrub-interval must be a number of seconds, 0 to disable")?;
     let paths = Paths::new(&data_dir);
 
     // TLS is opt-in on three mutually exclusive paths: bring your own
@@ -792,6 +864,8 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     // task instead of doing multi-gigabyte disk I/O inline on this loop —
     // see handle_api_command.
     let blob_store = std::sync::Arc::new(storage::BlobStore::new(&paths.blobs_dir)?);
+    fsutil::remove_stale_temp_files(&paths.blobs_dir)?;
+    let key_store = std::sync::Arc::new(keys::KeyStore::open(&paths.keys_dir, blob_store.clone(), keys::now_ms())?);
 
     // In-memory dataset manifests (see dataset.rs), one per dataset this
     // node's cluster config knows about, loaded from whatever's already on
@@ -847,6 +921,14 @@ async fn cmd_run(args: &[String]) -> Result<()> {
             [(DATASET_SYNC_PROTOCOL, ProtocolSupport::Full)],
             request_response::Config::default(),
         ),
+        replicate: request_response::cbor::Behaviour::new(
+            [(REPLICATE_PROTOCOL, ProtocolSupport::Full)],
+            request_response::Config::default().with_request_timeout(REPLICATE_TIMEOUT),
+        ),
+        key_sync: request_response::cbor::Behaviour::new(
+            [(KEY_SYNC_PROTOCOL, ProtocolSupport::Full)],
+            request_response::Config::default(),
+        ),
     };
 
     let mut swarm = Swarm::new(
@@ -859,19 +941,24 @@ async fn cmd_run(args: &[String]) -> Result<()> {
 
     swarm.listen_on(listen_addr.parse::<Multiaddr>().context("bad --listen address")?)?;
 
-    for peer in &cfg.peers {
-        if peer.peer_id == local_peer_id.to_string() {
-            continue;
-        }
-        match peer.addr.parse::<Multiaddr>() {
-            Ok(addr) => {
-                tracing::info!(peer = %peer.peer_id, %addr, "dialing configured peer");
-                if let Err(e) = swarm.dial(addr) {
-                    tracing::warn!(peer = %peer.peer_id, error = %e, "dial failed");
+    let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<Internal>();
+    let mut repl = Replicator::new(key_store.clone(), blob_store.clone(), min_copies, internal_tx);
+    repl.maintain_connections(&mut swarm, &cfg);
+
+    if scrub_interval_secs > 0 {
+        let key_store = key_store.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(scrub_interval_secs)).await;
+                let key_store = key_store.clone();
+                match tokio::task::spawn_blocking(move || key_store.scrub(Duration::from_millis(5))).await {
+                    Ok(Ok(0)) => tracing::info!("scrub finished, no damage found"),
+                    Ok(Ok(damaged)) => tracing::warn!(damaged, "scrub removed damaged blobs, repairing from peers"),
+                    Ok(Err(e)) => tracing::warn!(error = %e, "scrub failed"),
+                    Err(e) => tracing::warn!(error = %e, "scrub task panicked"),
                 }
             }
-            Err(e) => tracing::warn!(peer = %peer.peer_id, error = %e, "bad addr in config, skipping"),
-        }
+        });
     }
 
     // Fresh on every start: any file left here is from a PUT that never
@@ -921,7 +1008,7 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     // that request id arrives (or the requesting peer disconnects, which
     // we don't special-case here — the HTTP caller will just see a
     // timeout-shaped None if you add one; see README caveats).
-    let mut pending_gets: HashMap<OutboundRequestId, PendingGet> = HashMap::new();
+    let mut pending_gets: PendingGets = HashMap::new();
     // See MaterializedIndex's doc comment — tracks which (dataset, path,
     // hash) triples have actually been written to datasets-materialized/,
     // for the /v1/datasets status endpoint.
@@ -943,6 +1030,8 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     }
 
     let mut sync_tick = tokio::time::interval(Duration::from_secs(30));
+    let mut repl_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut purge_tick = tokio::time::interval(Duration::from_secs(60));
     // add-peer writes cluster.toml straight to disk and never talks to a
     // running node — so without this, `add-peer`'d against a node's own
     // data-dir while it's already `run`ning is silently stranded on disk
@@ -958,11 +1047,21 @@ async fn cmd_run(args: &[String]) -> Result<()> {
     loop {
         tokio::select! {
             event = swarm.select_next_some() => {
-                handle_event(&mut swarm, event, &mut cfg, &paths, &blob_store, &materialized_index, &mut pending_gets, &mut manifests)?;
+                handle_event(&mut swarm, event, &mut cfg, &paths, &blob_store, &materialized_index, &mut pending_gets, &mut manifests, &mut repl)?;
             }
+            Some(message) = internal_rx.recv() => {
+                repl.on_internal(&mut swarm, &cfg, &mut pending_gets, message);
+            }
+            _ = repl_tick.tick() => {
+                repl.maintain_connections(&mut swarm, &cfg);
+                repl.sync_all(&mut swarm, &cfg);
+                repl.repair(&mut swarm, &cfg, &mut pending_gets);
+            }
+            _ = purge_tick.tick() => repl.purge(),
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(cmd) => handle_api_command(&mut swarm, cmd, &cfg, &blob_store, &root_registry, &manifests, &materialized_index, &mut pending_gets)?,
+                    Some(ApiCommand::Key(cmd)) => repl.on_command(&mut swarm, &cfg, &mut pending_gets, cmd),
+                    Some(cmd) => handle_api_command(&mut swarm, cmd, &cfg, &blob_store, &root_registry, &manifests, &materialized_index, &mut pending_gets, &repl)?,
                     None => { /* all senders dropped; keep running the swarm anyway */ }
                 }
             }
@@ -971,11 +1070,13 @@ async fn cmd_run(args: &[String]) -> Result<()> {
                     Ok(object_key) => {
                         let blob_store = blob_store.clone();
                         let root_registry = root_registry.clone();
+                        let keys_dir = paths.keys_dir.clone();
                         let manifests_snapshot: Vec<DatasetManifest> = manifests.values().cloned().collect();
                         let min_age = Duration::from_secs(gc_min_age_secs);
                         tokio::spawn(async move {
                             let result = tokio::task::spawn_blocking(move || -> Result<gc::GcStats> {
-                                let live = gc::collect_live_set(&blob_store, &object_key, &root_registry, manifests_snapshot.iter())?;
+                                let mut live = gc::collect_live_set(&blob_store, &object_key, &root_registry, manifests_snapshot.iter())?;
+                                live.extend(keys::referenced_blobs(&keys_dir)?);
                                 gc::sweep(&blob_store, &live, min_age, false)
                             }).await;
                             match result {
@@ -1310,6 +1411,15 @@ enum FetchStage {
 enum GetCompletion {
     Http(oneshot::Sender<Result<Option<GetObjectHandle>>>),
     Materialize { dataset: String, rel_path: String, dest: PathBuf, index: MaterializedIndex },
+    /// A `/v1/keys` read waiting for blobs this node doesn't have.
+    Key { record: keys::KeyRecord, reply: oneshot::Sender<api::KeyReply> },
+    /// This node filling in its own copy: because another node asked it to
+    /// (`channel` is where to confirm), or repairing itself.
+    Replica {
+        key: String,
+        channel: Option<request_response::ResponseChannel<ReplicateResponse>>,
+        tx: mpsc::UnboundedSender<Internal>,
+    },
 }
 
 /// Finish resolving a `hash` — `outcome` is `Ok(Some(size))` if it's now
@@ -1330,6 +1440,15 @@ fn finish_get(
             let result = outcome
                 .map(|maybe_size| maybe_size.map(|size| GetObjectHandle { object_key, blob_store: blob_store.clone(), size }));
             let _ = reply.send(result);
+        }
+        GetCompletion::Key { record, reply } => {
+            let _ = reply.send(replication::key_fetch_result(record, object_key, blob_store, outcome));
+        }
+        GetCompletion::Replica { key, channel, tx } => {
+            if let Err(e) = &outcome {
+                tracing::warn!(error = %e, "couldn't store a replica");
+            }
+            let _ = tx.send(Internal::ReplicaFetched { key, channel, ok: matches!(outcome, Ok(Some(_))) });
         }
         GetCompletion::Materialize { dataset, rel_path, dest, index } => match outcome {
             Ok(Some(_size)) => {
@@ -1380,11 +1499,16 @@ fn finish_get(
 struct PendingGet {
     completion: GetCompletion,
     object_key: [u8; 32],
+    /// The object being resolved. Never changes, unlike `hash`, which moves
+    /// on to each chunk in turn.
+    root: [u8; 32],
     hash: [u8; 32],
     size: u64,
     stage: FetchStage,
     candidates: std::collections::VecDeque<PeerId>,
     peer_pool: Vec<PeerEntry>,
+    /// Try this peer first: the one that just told us it has the object.
+    prefer: Option<PeerId>,
 }
 
 /// Every peer worth trying for one blob request, in order: currently
@@ -1460,11 +1584,13 @@ fn start_get(
                 let pending = PendingGet {
                     completion,
                     object_key,
+                    root: hash,
                     hash,
                     size: total_size,
                     stage: FetchStage::Chunks { remaining: chunk_hashes.into() },
                     candidates: std::collections::VecDeque::new(),
                     peer_pool: known_peers.to_vec(),
+                    prefer: None,
                 };
                 drive_pending_get(swarm, blob_store, pending, pending_gets);
                 return;
@@ -1484,11 +1610,13 @@ fn start_get(
     let pending = PendingGet {
         completion,
         object_key,
+        root: hash,
         hash,
         size: 0, // unknown until the root arrives
         stage: FetchStage::Root,
         candidates,
         peer_pool: known_peers.to_vec(),
+        prefer: None,
     };
     dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
 }
@@ -1502,8 +1630,10 @@ fn handle_api_command(
     manifests: &HashMap<String, DatasetManifest>,
     materialized_index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
+    repl: &Replicator,
 ) -> Result<()> {
     match cmd {
+        ApiCommand::Key(_) => unreachable!("handled by the replicator before this"),
         ApiCommand::PutObject { tmp_path, size, reply } => {
             let object_key = match cfg.object_key() {
                 Ok(k) => k,
@@ -1565,11 +1695,13 @@ fn handle_api_command(
             let _ = reply.send(build_dataset_statuses(manifests, materialized_index, name.as_deref()));
         }
         ApiCommand::Metrics { reply } => {
+            let repl_ready = repl.readiness(swarm, cfg);
             let snapshot = metrics::NodeSnapshot {
                 connected_peers: swarm.connected_peers().count(),
                 known_peers: cfg.peers.len(),
                 config_version: cfg.version,
                 pending_gets: pending_gets.len(),
+                keys: repl_ready,
                 datasets: build_dataset_statuses(manifests, materialized_index, None),
             };
             let _ = reply.send(snapshot);
@@ -1642,8 +1774,8 @@ fn dispatch_next_candidate(
             pending_gets.insert(req_id, pending);
         }
         None => {
-            let PendingGet { completion, object_key, hash, .. } = pending;
-            finish_get(completion, object_key, blob_store, hash, Ok(None));
+            let PendingGet { completion, object_key, root, .. } = pending;
+            finish_get(completion, object_key, blob_store, root, Ok(None));
         }
     }
 }
@@ -1666,9 +1798,8 @@ fn drive_pending_get(
             FetchStage::Chunks { remaining } => match remaining.front() {
                 Some(h) => *h,
                 None => {
-                    let hash = pending.hash;
-                    let PendingGet { completion, object_key, size, .. } = pending;
-                    finish_get(completion, object_key, blob_store, hash, Ok(Some(size)));
+                    let PendingGet { completion, object_key, root, size, .. } = pending;
+                    finish_get(completion, object_key, blob_store, root, Ok(Some(size)));
                     return;
                 }
             },
@@ -1687,6 +1818,9 @@ fn drive_pending_get(
 
         pending.hash = next_hash;
         pending.candidates = candidate_peers(swarm, &pending.peer_pool);
+        if let Some(i) = pending.prefer.and_then(|p| pending.candidates.iter().position(|c| *c == p)) {
+            pending.candidates.swap(0, i);
+        }
         dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
         return;
     }
@@ -1701,7 +1835,14 @@ fn handle_event(
     materialized_index: &MaterializedIndex,
     pending_gets: &mut HashMap<OutboundRequestId, PendingGet>,
     manifests: &mut HashMap<String, DatasetManifest>,
+    repl: &mut Replicator,
 ) -> Result<()> {
+    // Turn away servers that aren't (or are no longer) part of the cluster,
+    // including requests already queued on an open connection.
+    if let Some(peer) = event_peer(&event).filter(|p| !cfg.allows(&p.to_string())) {
+        let _ = swarm.disconnect_peer_id(peer);
+        return Ok(());
+    }
     match event {
         SwarmEvent::NewListenAddr { address, .. } => {
             tracing::info!(%address, "listening");
@@ -1715,6 +1856,7 @@ fn handle_event(
                 .behaviour_mut()
                 .config_sync
                 .send_request(&peer_id, ConfigSyncRequest { our_version: cfg.version });
+            repl.sync_with(swarm, peer_id);
             // Same for every known dataset — a node that's never seen a
             // dataset's manifest starts from version 0, so it'll accept
             // whatever the peer has.
@@ -1726,6 +1868,8 @@ fn handle_event(
                 );
             }
         }
+        SwarmEvent::Behaviour(RymBehaviourEvent::Replicate(event)) => repl.on_replicate_event(event),
+        SwarmEvent::Behaviour(RymBehaviourEvent::KeySync(event)) => repl.on_key_sync_event(swarm, cfg, event),
         SwarmEvent::Behaviour(RymBehaviourEvent::ConfigSync(request_response::Event::Message {
             peer,
             message,
@@ -1819,77 +1963,24 @@ fn handle_event(
             message,
         })) => match message {
             request_response::Message::Request { request, channel, .. } => {
-                let data = blob_store.get(&request.hash).unwrap_or(None);
-                let _ = swarm
-                    .behaviour_mut()
-                    .blobs
-                    .send_response(channel, BlobResponse { data });
+                let (store, tx) = (blob_store.clone(), repl.tx.clone());
+                tokio::task::spawn_blocking(move || {
+                    let data = store.get(&request.hash).unwrap_or(None);
+                    let _ = tx.send(Internal::BlobRead { channel, data });
+                });
             }
             request_response::Message::Response { request_id, response } => {
-                if let Some(mut pending) = pending_gets.remove(&request_id) {
+                if let Some(pending) = pending_gets.remove(&request_id) {
                     match response.data {
+                        // Store it before using it: repeat reads then come
+                        // from local disk, and `put_expected` checks it
+                        // really is the blob we asked for.
                         Some(ciphertext) => {
-                            // Cache to disk *before* trusting it — this both
-                            // gives repeat GETs (from this node or, once
-                            // served back out, from other peers) a local
-                            // copy instead of re-fetching over the network
-                            // every time, and doubles as the integrity
-                            // check: put_ciphertext hashes what actually
-                            // arrived, so a peer that responds with content
-                            // that doesn't match the hash we asked for gets
-                            // caught here rather than silently accepted.
-                            let actual_hash = match blob_store.put_ciphertext(&ciphertext) {
-                                Ok(h) => h,
-                                Err(e) => {
-                                    let PendingGet { completion, object_key, hash, .. } = pending;
-                                    finish_get(completion, object_key, blob_store, hash, Err(e));
-                                    return Ok(());
-                                }
-                            };
-                            if actual_hash != pending.hash {
-                                tracing::warn!(
-                                    from = %peer,
-                                    expected = %hex::encode(pending.hash),
-                                    got = %hex::encode(actual_hash),
-                                    "peer returned content that doesn't match the requested hash — trying next candidate"
-                                );
-                                dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
-                                return Ok(());
-                            }
-                            match &pending.stage {
-                                FetchStage::Root => {
-                                    let envelope = match storage::decrypt_object(&pending.object_key, &ciphertext) {
-                                        Ok(v) => v,
-                                        Err(e) => {
-                                            let PendingGet { completion, object_key, hash, .. } = pending;
-                                            finish_get(completion, object_key, blob_store, hash, Err(e));
-                                            return Ok(());
-                                        }
-                                    };
-                                    match storage::decode_envelope(&envelope) {
-                                        Ok(storage::Envelope::Inline(data)) => {
-                                            let hash = pending.hash;
-                                            let PendingGet { completion, object_key, .. } = pending;
-                                            finish_get(completion, object_key, blob_store, hash, Ok(Some(data.len() as u64)));
-                                        }
-                                        Ok(storage::Envelope::Chunked { total_size, chunk_hashes }) => {
-                                            pending.size = total_size;
-                                            pending.stage = FetchStage::Chunks { remaining: chunk_hashes.into() };
-                                            drive_pending_get(swarm, blob_store, pending, pending_gets);
-                                        }
-                                        Err(e) => {
-                                            let PendingGet { completion, object_key, hash, .. } = pending;
-                                            finish_get(completion, object_key, blob_store, hash, Err(e));
-                                        }
-                                    }
-                                }
-                                FetchStage::Chunks { .. } => {
-                                    // Already cached above; drive_pending_get
-                                    // will see it's now local and move on to
-                                    // whatever's still missing, or finish.
-                                    drive_pending_get(swarm, blob_store, pending, pending_gets);
-                                }
-                            }
+                            let (store, tx) = (blob_store.clone(), repl.tx.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let result = store.put_expected(&pending.hash, &ciphertext);
+                                let _ = tx.send(Internal::BlobStored { peer, pending, ciphertext, result });
+                            });
                         }
                         None => {
                             // This peer doesn't have the blob `pending.hash`
@@ -1916,4 +2007,65 @@ fn handle_event(
         _ => {}
     }
     Ok(())
+}
+
+/// Carry on with a fetch now that the blob it was waiting for is on disk.
+fn on_blob_stored(
+    swarm: &mut Swarm<RymBehaviour>,
+    blob_store: &std::sync::Arc<storage::BlobStore>,
+    pending_gets: &mut PendingGets,
+    peer: PeerId,
+    mut pending: PendingGet,
+    ciphertext: Vec<u8>,
+    result: Result<bool>,
+) {
+    let outcome = match result {
+        Ok(true) => match &pending.stage {
+            // drive_pending_get will see it's now local and move on to
+            // whatever is still missing, or finish.
+            FetchStage::Chunks { .. } => {
+                drive_pending_get(swarm, blob_store, pending, pending_gets);
+                return;
+            }
+            FetchStage::Root => {
+                match storage::decrypt_object(&pending.object_key, &ciphertext).and_then(|b| storage::decode_envelope(&b)) {
+                    Ok(storage::Envelope::Inline(data)) => Ok(Some(data.len() as u64)),
+                    Ok(storage::Envelope::Chunked { total_size, chunk_hashes }) => {
+                        pending.size = total_size;
+                        pending.stage = FetchStage::Chunks { remaining: chunk_hashes.into() };
+                        drive_pending_get(swarm, blob_store, pending, pending_gets);
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        },
+        Ok(false) => {
+            tracing::warn!(
+                from = %peer,
+                expected = %hex::encode(pending.hash),
+                "peer returned content that doesn't match the requested hash — trying next candidate"
+            );
+            dispatch_next_candidate(swarm, blob_store, pending, pending_gets);
+            return;
+        }
+        Err(e) => Err(e),
+    };
+    let PendingGet { completion, object_key, root, .. } = pending;
+    finish_get(completion, object_key, blob_store, root, outcome);
+}
+
+/// Which peer an event came from, for events that let a peer in or carry a
+/// message from one.
+fn event_peer(event: &SwarmEvent<RymBehaviourEvent>) -> Option<PeerId> {
+    use request_response::Event::Message;
+    match event {
+        SwarmEvent::ConnectionEstablished { peer_id, .. } => Some(*peer_id),
+        SwarmEvent::Behaviour(RymBehaviourEvent::Blobs(Message { peer, .. }))
+        | SwarmEvent::Behaviour(RymBehaviourEvent::ConfigSync(Message { peer, .. }))
+        | SwarmEvent::Behaviour(RymBehaviourEvent::DatasetSync(Message { peer, .. }))
+        | SwarmEvent::Behaviour(RymBehaviourEvent::Replicate(Message { peer, .. }))
+        | SwarmEvent::Behaviour(RymBehaviourEvent::KeySync(Message { peer, .. })) => Some(*peer),
+        _ => None,
+    }
 }

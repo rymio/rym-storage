@@ -192,7 +192,8 @@ pub fn cmd_gc(args: &[String]) -> Result<()> {
         }
     }
 
-    let live = collect_live_set(&blob_store, &object_key, &registry, manifests.iter())?;
+    let mut live = collect_live_set(&blob_store, &object_key, &registry, manifests.iter())?;
+    live.extend(crate::keys::referenced_blobs(&paths.keys_dir)?);
     let stats = sweep(&blob_store, &live, Duration::from_secs(min_age_secs), dry_run)?;
 
     println!(

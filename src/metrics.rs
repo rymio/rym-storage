@@ -26,7 +26,7 @@
 //! is scoped for, and it's one less piece of in-memory state that could
 //! drift from what's actually on disk.
 
-use crate::api::DatasetStatus;
+use crate::api::{DatasetStatus, Readiness};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// HTTP-layer request counters, one instance shared (via `Arc`) across
@@ -72,6 +72,7 @@ pub struct NodeSnapshot {
     pub config_version: u64,
     pub pending_gets: usize,
     pub datasets: Vec<DatasetStatus>,
+    pub keys: Readiness,
 }
 
 /// Render everything into Prometheus text-exposition format
@@ -180,6 +181,19 @@ pub fn render(http: &HttpMetrics, node: &NodeSnapshot, blob_count: usize, blob_b
         "gauge",
         node.pending_gets
     );
+    metric!("rym_key_objects", "Live objects in the replicated key store.", "gauge", node.keys.objects);
+    metric!(
+        "rym_key_objects_incomplete",
+        "Replicated objects this node knows of but doesn't hold all the data for yet.",
+        "gauge",
+        node.keys.incomplete
+    );
+    metric!(
+        "rym_write_quorum",
+        "1 if enough servers are reachable for a replicated write to succeed.",
+        "gauge",
+        node.keys.ready as u8
+    );
 
     for d in &node.datasets {
         let name = prometheus_escape(&d.name);
@@ -228,7 +242,7 @@ mod tests {
     #[test]
     fn render_includes_help_and_type_for_every_metric() {
         let http = HttpMetrics::default();
-        let node = NodeSnapshot { connected_peers: 1, known_peers: 2, config_version: 3, pending_gets: 0, datasets: vec![] };
+        let node = NodeSnapshot { connected_peers: 1, known_peers: 2, config_version: 3, pending_gets: 0, datasets: vec![], keys: Readiness::default() };
         let text = render(&http, &node, 0, 0);
         for name in ["rym_http_put_requests_total", "rym_blobs_count", "rym_connected_peers"] {
             assert!(text.contains(&format!("# HELP {name} ")), "missing HELP for {name}");
@@ -242,7 +256,7 @@ mod tests {
         HttpMetrics::inc(&http.put_requests);
         HttpMetrics::inc(&http.put_requests);
         HttpMetrics::add(&http.put_bytes, 1024);
-        let node = NodeSnapshot { connected_peers: 0, known_peers: 0, config_version: 0, pending_gets: 0, datasets: vec![] };
+        let node = NodeSnapshot { connected_peers: 0, known_peers: 0, config_version: 0, pending_gets: 0, datasets: vec![], keys: Readiness::default() };
         let text = render(&http, &node, 5, 999);
 
         assert!(text.contains("rym_http_put_requests_total 2\n"));
@@ -272,7 +286,7 @@ mod tests {
                 entries: vec![],
             },
         ];
-        let node = NodeSnapshot { connected_peers: 0, known_peers: 0, config_version: 0, pending_gets: 0, datasets };
+        let node = NodeSnapshot { connected_peers: 0, known_peers: 0, config_version: 0, pending_gets: 0, datasets, keys: Readiness::default() };
         let text = render(&http, &node, 0, 0);
 
         assert!(text.contains("rym_dataset_materialized{name=\"a\"} 1\n"));
@@ -286,7 +300,7 @@ mod tests {
     #[test]
     fn render_with_no_datasets_advertises_no_dataset_metric_names() {
         let http = HttpMetrics::default();
-        let node = NodeSnapshot { connected_peers: 0, known_peers: 0, config_version: 0, pending_gets: 0, datasets: vec![] };
+        let node = NodeSnapshot { connected_peers: 0, known_peers: 0, config_version: 0, pending_gets: 0, datasets: vec![], keys: Readiness::default() };
         let text = render(&http, &node, 0, 0);
         assert!(!text.contains("rym_dataset_materialized"));
     }

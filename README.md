@@ -8,7 +8,7 @@ bakes private-network membership and encryption-at-rest in from the start,
 at the cost of being a much smaller, single-purpose piece of software).
 
 Builds and runs. `cargo test` covers it two ways (see "Testing" below):
-50 unit tests for the pure/security-relevant logic (encryption and
+62 unit tests for the pure/security-relevant logic (encryption and
 tamper-detection, chunk envelope encode/decode + exact-boundary chunking,
 config/manifest signature verification including forged-signature,
 wrong-admin-key, and forged/replayed-rotation rejection, path-traversal
@@ -76,8 +76,7 @@ their source files or their on-disk replicas current (fixed by
 `dataset-watch` and the materializer — see "Dataset replication").
 
 Not yet exercised: a real multi-machine deployment (only localhost so
-far) and admin-key rotation (still not implemented — see Known
-limitations).
+far).
 
 ## Design goals (why it looks like this)
 
@@ -131,8 +130,9 @@ limitations).
                             │              │
                  encrypt/decrypt      libp2p request-response
                  (storage.rs)          protocols:
-                            │            - /rym-storage/blob/1.0.0
+                            │            - /rym-storage/blob/2.0.0
                             ▼            - /rym-storage/config-sync/1.0.0
+                                         - /rym-storage/{replicate,key-sync}/1.0.0
                      local blob store               │
                      (content-addressed              ▼
                       by ciphertext hash)     other cluster nodes
@@ -157,6 +157,8 @@ needs to reason about concurrent mutation of cluster state.
 | `protocol.rs` | Wire message types for the three request-response protocols |
 | `storage.rs` | `BlobStore` (content-addressed local disk storage), encrypt/decrypt helpers, and the chunking envelope (see "Object chunking & streaming") |
 | `api.rs` | HTTP API: routes, auth, streaming PUT/GET, dataset status, translating HTTP calls into `ApiCommand`s |
+| `keys.rs` | `KeyStore`: the named, expiring objects behind `/v1/keys` and their on-disk records (see "Replicated objects") |
+| `replication.rs` | `Replicator`: majority writes, reconnecting, catch-up, repair |
 | `watch.rs` | `dataset-watch`: directory walking + ignore rules, SQLite `VACUUM INTO` snapshotting, poll/debounce scheduling, shared with `dataset-publish` via `publish_dataset_version` |
 
 ## Network ports
@@ -197,7 +199,7 @@ Two commands, for two different situations:
 **You still have the old key — `admin-rotate`.** Generates a fresh admin
 key, has the OLD key sign a rotation proof for it (a signature over the
 new key + the version the rotation takes effect at — see
-`config::sign_admin_rotation`), and saves a config carrying both. Every
+`ClusterConfig::rotate_admin`), and saves a config carrying both. Every
 other node adopts it automatically the same way it adopts any other config
 change — `ClusterConfig::merge_incoming` treats "a config claiming a
 different admin key" as acceptable *only* if it carries a rotation proof
@@ -205,6 +207,11 @@ that verifies against the OLD key the node already trusts; without a valid
 proof, a self-consistent config for a brand new key is rejected regardless
 of its version, precisely to stop anyone who can mint their own keypair
 from getting it adopted just by claiming a higher version number.
+The config keeps the proof of every rotation so far, so a node that was
+offline for several, or for other changes made since, still follows them
+from the key it trusts to the current one. Upgrade every node before
+rotating: builds that keep only the latest proof can't read this history
+and will refuse the config.
 
 **The old key is gone (lost, or compromised) — `admin-force-trust`.** No
 rotation proof is possible without the old key, so this can't propagate
@@ -481,6 +488,86 @@ target to be quiet before publishing, but doesn't make SQLite entries wait
 on that, so a dataset made entirely of `--sqlite-file`/auto-detected
 targets reacts on every tick a change is seen, no debounce delay at all.
 
+## Replicated objects (`/v1/keys`)
+
+`POST /v1/objects` stores an object on one node and leaves the rest to
+fetch it on demand, so losing that node before anyone asks loses the
+object. `/v1/keys/:key` is for data that must survive a lost server: files
+under a name you choose, with an optional expiry, copied to every node.
+
+- **Writes are confirmed by a majority.** `PUT` returns `201` only once a
+  majority of the cluster's members (2 of 3, 3 of 5) have the object
+  synced to disk. The remaining nodes get it moments later. Without a
+  majority the answer is `503`; the write may or may not have been kept,
+  so retry it (repeating a `PUT` is harmless). `--min-copies N` overrides
+  the majority; setting it below a majority trades safety for uptime.
+- **`404` means gone, `503` means "can't tell".** A node that lacks a key
+  asks the others, and only says `404` once enough of them have answered.
+- **Nodes heal themselves.** Every 5s a node redials missing members and
+  compares its holdings with connected ones, fetching whatever it lacks.
+  Every `--scrub-interval` (default daily) it re-reads its own blobs and
+  replaces missing or damaged ones from another node.
+- **Deletes and expiry** apply on every node, including ones that were
+  offline at the time. A deleted key is remembered for at least 30 days;
+  **a node offline for longer than that must be wiped and rejoined**, or it
+  may bring deleted objects back.
+
+What it is not:
+
+- **Not a database.** Two simultaneous writes to one key resolve by
+  timestamp, last write wins, with no transactions or conditional writes.
+  Clocks must be synchronised (NTP): a write stamped more than 10 minutes
+  ahead of a node's own clock is refused.
+- **Not sharded.** Every node stores every object, so capacity is that of
+  the smallest disk. More nodes add safety, not space.
+- **Two nodes are worse than one for writes**: a majority of 2 is 2, so
+  losing either stops writes. Use 3 or 5.
+
+Upgrading from a build without this: the blob protocol is now `2.0.0`,
+which older nodes don't speak, so upgrade all nodes together.
+
+### Using it for sigs.au media
+
+`media-store` stores attachments here when started with:
+
+```
+MEDIA_BACKEND=rym
+RYM_STORAGE_URLS=http://127.0.0.1:8787
+RYM_STORAGE_TOKEN=<this node's API token>
+```
+
+`RYM_STORAGE_URLS` takes a comma-separated list, tried in order. Keep to
+the node on the same host unless the others are reached over `https://` or
+a private network, because the token and the file cross that link. All
+nodes in the list must share one token.
+
+Run the node as a service, with the token in a root-owned `0600` file
+rather than on the command line, where `ps` shows it:
+
+```ini
+[Unit]
+Description=rym-storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rym
+EnvironmentFile=/etc/rym-storage.env
+# /etc/rym-storage.env contains: RYM_API_TOKEN=...
+ExecStart=/usr/local/bin/rym-storage run --data-dir /var/lib/rym-storage \
+    --listen /ip4/0.0.0.0/tcp/4001 --api-listen 127.0.0.1:8787 \
+    --gc-interval 3600
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Expired and deleted attachments are removed from disk by themselves, about
+10 minutes later. `--gc-interval` mops up what that can miss: pieces left
+by an interrupted upload, or by a restart inside those 10 minutes.
+
 ## Garbage collection
 
 Blobs used to accumulate forever with no way to reclaim any of them. `gc`
@@ -548,6 +635,12 @@ rym-storage add-peer --data-dir DIR --peer-id ID --addr MULTIADDR
     this node, and anyone who syncs it has no way to dial back here
     after their own restart (see "Bringing up a 2-node cluster" below).
 
+rym-storage remove-peer --data-dir DIR --peer-id ID
+    Requires admin.key. Removes a member, bumps version, re-signs. The
+    others disconnect it and refuse it from then on, even though it still
+    has the swarm key. It also still has the object key and everything on
+    its disk, so wipe the machine if you can.
+
 rym-storage admin-rotate --data-dir DIR
     Requires admin.key. Generates a fresh admin key, has the OLD key sign a
     rotation proof for it, bumps + saves the config. Propagates to every
@@ -595,6 +688,7 @@ rym-storage dataset-watch --data-dir DIR --name NAME
 rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]
                  [--api-listen 127.0.0.1:8787] [--api-token TOKEN]
                  [--gc-interval SECS] [--gc-min-age-secs 3600]
+                 [--min-copies N] [--scrub-interval 86400]
                  [--tls-cert PATH --tls-key PATH | --tls-self-signed
                   [--tls-self-signed-host NAME ...]]
     Starts the node: libp2p swarm (dials configured peers, serves blob
@@ -607,7 +701,8 @@ rym-storage run --data-dir DIR [--listen /ip4/0.0.0.0/tcp/4001]
     also opt-in (absent = plain HTTP, logged as a warning at startup) —
     bring a cert/key pair, or use --tls-self-signed to generate and reuse
     one automatically; see "TLS" in the Security model section for the
-    tradeoff between the two before choosing.
+    tradeoff between the two before choosing. --min-copies and
+    --scrub-interval (0 = never) are explained in "Replicated objects".
 
 rym-storage deploy --data-dir DIR --deploy-ip IP --remote-path DIR
                     [--ssh-user USER] [--ssh-port 22]
@@ -757,6 +852,18 @@ unregister.
 → 404 not a directly-PUT object on this node, or already deleted
 ```
 
+### `/v1/keys/:key`
+See "Replicated objects". A key is 1–200 characters from
+`A-Z a-z 0-9 . _ - :`.
+```
+PUT    [?ttl_seconds=N]  → 201 {"key", "size", "created_at", "expires_at", "copies"}  (times in ms)
+GET                      → 200 <bytes>, with x-created-at and x-expires-at headers
+HEAD                     → 200, the same headers without the body
+DELETE                   → 204
+any    → 400 bad key or ttl, 401 bad token, 404 no such object (not PUT),
+         503 not enough servers reachable to be sure; retry
+```
+
 ### `GET /v1/datasets`
 Sync/materialization health for every dataset this node knows about — see
 "Dataset replication". `200` always (empty array if none registered).
@@ -792,7 +899,13 @@ exposed and the design tradeoffs.
 ```
 
 ### `GET /healthz`
-No auth required. `200 ok`.
+No auth required. `200 ok`. Only says the process is up.
+
+### `GET /readyz`
+Requires the bearer token. `200` if this node can currently take
+`/v1/keys` writes, otherwise `503`. The JSON body includes `members`,
+`reachable`, `objects` and `incomplete` (objects this node knows of but
+doesn't fully hold yet). Point a load balancer or uptime check here.
 
 ## Observability
 
@@ -818,6 +931,8 @@ enough to audit" goal applies here too):
   `rym_config_version`, `rym_pending_gets` (in-flight object fetches not
   yet resolved — a number that's persistently high suggests fetches are
   stalling, e.g. a peer that's known but unreachable).
+- **Replicated objects**: `rym_key_objects`, `rym_key_objects_incomplete`
+  (alert if it stays above zero), `rym_write_quorum`.
 - **Per-dataset gauges**, labeled `{name="..."}`: `rym_dataset_materialized`
   (0/1), `rym_dataset_version`, `rym_dataset_entries_total`,
   `rym_dataset_entries_materialized` — the same data `/v1/datasets`
@@ -912,6 +1027,13 @@ Roughly in priority order if you're picking this back up:
    — cross-compile the binary for the target first and run `deploy` from
    somewhere that binary itself runs (there's no `--binary PATH` override
    yet to substitute a different build without doing that).
+10. **The swarm and object keys can't be rotated in practice.** There is
+    no command for it, and existing objects would have to be re-encrypted.
+    A node that has been removed or compromised keeps the object key.
+11. **Dataset publishing re-sends whole files.** Changing one row of a
+    database stores and copies the entire file again, and a standby can be
+    behind by the publish interval. Fine for backups, not a substitute for
+    a replicated database.
 
 ## Testing
 
@@ -919,7 +1041,7 @@ Roughly in priority order if you're picking this back up:
 cargo test
 ```
 
-Runs both suites:
+Runs all three suites:
 
 - **Unit tests**, `#[cfg(test)] mod tests` inside the relevant source file
   (`storage.rs`, `config.rs`, `watch.rs`, `deploy.rs`, `gc.rs`, `tls.rs`,
@@ -962,7 +1084,13 @@ Runs both suites:
   GET (request counts, byte totals, blob count) rather than just staying
   at their zero-value defaults.
 
-Both suites are fast (a couple seconds total); the integration suite is
+- **Cluster failure tests**, `tests/cluster.rs` — `/v1/keys` on real
+  clusters with nodes killed the instant a write is confirmed, links cut
+  and restored, blobs corrupted on disk, members removed, and nodes
+  returning after missing writes and deletes. Also covers a dataset file
+  over 4MiB, which used to materialize wrongly or not at all.
+
+The suites take about half a minute; the integration suite is
 what would catch a regression in the exact scenarios "Status" above was
 manually verified against, without needing to re-run them by hand.
 

@@ -42,6 +42,16 @@ impl BlobStore {
         Ok(hash)
     }
 
+    /// Store a blob received from a peer, if it really is the one asked for.
+    /// Returns false, storing nothing, if it isn't.
+    pub fn put_expected(&self, hash: &[u8; 32], ciphertext: &[u8]) -> Result<bool> {
+        if blake3::hash(ciphertext).as_bytes() != hash {
+            return Ok(false);
+        }
+        self.put_ciphertext(ciphertext)?;
+        Ok(true)
+    }
+
     pub fn has(&self, hash: &[u8; 32]) -> bool {
         self.path_for(hash).exists()
     }
@@ -283,6 +293,12 @@ pub fn materialize_to_path(store: &BlobStore, key: &[u8; 32], hash: &[u8; 32], d
 /// use for everything (GET, dataset manifest entries, ...) whether or not
 /// the object ended up chunked underneath.
 pub fn seal_and_store(store: &BlobStore, key: &[u8; 32], path: &Path, size: u64) -> Result<[u8; 32]> {
+    Ok(seal_and_list(store, key, path, size)?[0])
+}
+
+/// [seal_and_store], returning every blob written: the root first, then any
+/// chunks.
+pub fn seal_and_list(store: &BlobStore, key: &[u8; 32], path: &Path, size: u64) -> Result<Vec<[u8; 32]>> {
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let envelope = if size as usize <= CHUNK_SIZE {
         let mut buf = Vec::with_capacity(size as usize);
@@ -306,7 +322,11 @@ pub fn seal_and_store(store: &BlobStore, key: &[u8; 32], path: &Path, size: u64)
         Envelope::Chunked { total_size: size, chunk_hashes }
     };
     let root_ct = encrypt_object(key, &encode_envelope(&envelope))?;
-    store.put_ciphertext(&root_ct)
+    let mut blobs = vec![store.put_ciphertext(&root_ct)?];
+    if let Envelope::Chunked { chunk_hashes, .. } = envelope {
+        blobs.extend(chunk_hashes);
+    }
+    Ok(blobs)
 }
 
 #[cfg(test)]

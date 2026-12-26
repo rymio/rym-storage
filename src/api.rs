@@ -10,6 +10,11 @@
 //!   GET    /v1/objects/:hash                        -> raw bytes
 //!   HEAD   /v1/objects/:hash                         -> 200/404, local-only check
 //!   DELETE /v1/objects/:hash                         -> 204/404, see below
+//!   PUT    /v1/keys/:key?ttl_seconds=N               body: raw bytes -> { key, copies, ... }, replicated
+//!   GET    /v1/keys/:key                             -> raw bytes
+//!   HEAD   /v1/keys/:key                             -> 200/404
+//!   DELETE /v1/keys/:key                             -> 204/404, on every node
+//!   GET    /readyz                                   -> 200/503, can this node take writes?
 //!   GET    /v1/datasets                              -> [DatasetStatus] for every known dataset
 //!   GET    /v1/datasets/:name                        -> DatasetStatus, sync/materialization health
 //!   GET    /metrics                                   -> Prometheus text exposition (see metrics.rs)
@@ -44,18 +49,20 @@
 //! this API accepts objects of any size (see README's "Known limitations"
 //! on why: multi-gigabyte backups are an explicit use case).
 
+use crate::keys::{self, KeyRecord};
 use crate::metrics;
+use crate::replication::KeyCommand;
 use crate::storage;
 use axum::{
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use futures::StreamExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
@@ -77,6 +84,8 @@ pub struct GetObjectHandle {
 /// (in main.rs) owns the only `Swarm` and the only mutable `ClusterConfig`;
 /// this is the sole way in from HTTP-handler tasks.
 pub enum ApiCommand {
+    /// The replicated key store — see `replication.rs`.
+    Key(KeyCommand),
     /// Encrypt+store the plaintext already spooled to `tmp_path` (`size`
     /// bytes), return the content hash. `tmp_path` is created and cleaned
     /// up by the HTTP handler (see `put_object`) — the node loop only reads
@@ -122,6 +131,33 @@ pub enum ApiCommand {
     Metrics {
         reply: oneshot::Sender<metrics::NodeSnapshot>,
     },
+}
+
+/// Why a `/v1/keys` request failed. `Unavailable` is separate from `NotFound`
+/// so a client never mistakes "can't reach enough servers" for "it's gone".
+#[derive(Debug)]
+pub enum KeyError {
+    NotFound,
+    Unavailable(String),
+    Internal(String),
+}
+
+/// The stored record, and how many nodes had it when the client was answered.
+pub type WriteReply = Result<(KeyRecord, usize), KeyError>;
+/// The record, and a handle to its data if that was asked for.
+pub type KeyReply = Result<(KeyRecord, Option<GetObjectHandle>), KeyError>;
+
+/// `GET /readyz`.
+#[derive(Debug, Default, Serialize)]
+pub struct Readiness {
+    pub ready: bool,
+    pub members: usize,
+    pub reachable: usize,
+    /// Nodes that must hold a write before it is acknowledged.
+    pub needed: usize,
+    pub objects: usize,
+    /// Objects this node has yet to fetch all the data for.
+    pub incomplete: usize,
 }
 
 /// One dataset's replication/materialization health, as reported by
@@ -192,9 +228,8 @@ fn check_auth(headers: &HeaderMap, expected: &str) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|tok| {
-            // constant-time-ish compare; good enough for a single static
-            // token, swap for a proper constant_time_eq if this grows.
-            tok.len() == expected.len() && tok.as_bytes() == expected.as_bytes()
+            // Compare hashes, so timing says nothing about the token.
+            blake3::hash(tok.as_bytes()) == blake3::hash(expected.as_bytes())
         })
         .unwrap_or(false)
 }
@@ -215,53 +250,10 @@ async fn put_object_impl(state: &ApiState, request: Request) -> axum::response::
         return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
     }
     metrics::HttpMetrics::inc(&state.metrics.put_requests);
-
-    let tmp_path = state
-        .tmp_dir
-        .join(format!("put-{}-{:016x}", std::process::id(), rand::random::<u64>()));
-    // Owner-only (0600), like every other file under --data-dir that ever
-    // holds sensitive bytes (see fsutil::write_private_atomic) — this one
-    // briefly holds plaintext before it's read back, encrypted, and stored.
-    let mut open_options = tokio::fs::OpenOptions::new();
-    open_options.write(true).create_new(true);
-    #[cfg(unix)]
-    open_options.mode(0o600);
-    let mut file = match open_options.open(&tmp_path).await {
-        Ok(f) => f,
-        Err(e) => {
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("creating temp upload file: {e}"))
-                .into_response()
-        }
+    let (tmp_path, total) = match spool_body(state, request).await {
+        Ok(v) => v,
+        Err(response) => return response,
     };
-
-    let mut stream = request.into_body().into_data_stream();
-    let mut total: u64 = 0;
-    loop {
-        match stream.next().await {
-            Some(Ok(chunk)) => {
-                if let Err(e) = file.write_all(&chunk).await {
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    return err(StatusCode::INTERNAL_SERVER_ERROR, format!("writing upload: {e}")).into_response();
-                }
-                total += chunk.len() as u64;
-            }
-            Some(Err(e)) => {
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                return err(StatusCode::BAD_REQUEST, format!("reading upload body: {e}")).into_response();
-            }
-            None => break,
-        }
-    }
-    if let Err(e) = file.flush().await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("flushing upload: {e}")).into_response();
-    }
-    drop(file);
-
-    if total == 0 {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return err(StatusCode::BAD_REQUEST, "empty body").into_response();
-    }
 
     let (reply, rx) = oneshot::channel();
     if state
@@ -286,6 +278,58 @@ async fn put_object_impl(state: &ApiState, request: Request) -> axum::response::
         Ok(Err(e)) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "node loop dropped the request").into_response(),
     }
+}
+
+/// Stream a request body to a temp file, returning its path and size. The
+/// caller deletes the file; on error it is already gone.
+async fn spool_body(state: &ApiState, request: Request) -> Result<(PathBuf, u64), axum::response::Response> {
+    let tmp_path = state
+        .tmp_dir
+        .join(format!("put-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+    // Owner-only (0600), like every other file under --data-dir that ever
+    // holds sensitive bytes (see fsutil::write_private_atomic) — this one
+    // briefly holds plaintext before it's read back, encrypted, and stored.
+    let mut open_options = tokio::fs::OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    open_options.mode(0o600);
+    let mut file = match open_options.open(&tmp_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("creating temp upload file: {e}")).into_response())
+        }
+    };
+
+    let mut stream = request.into_body().into_data_stream();
+    let mut total: u64 = 0;
+    loop {
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                if let Err(e) = file.write_all(&chunk).await {
+                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                    return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("writing upload: {e}")).into_response());
+                }
+                total += chunk.len() as u64;
+            }
+            Some(Err(e)) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(err(StatusCode::BAD_REQUEST, format!("reading upload body: {e}")).into_response());
+            }
+            None => break,
+        }
+    }
+    if let Err(e) = file.flush().await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("flushing upload: {e}")).into_response());
+    }
+    drop(file);
+
+    if total == 0 {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err(StatusCode::BAD_REQUEST, "empty body").into_response());
+    }
+
+    Ok((tmp_path, total))
 }
 
 fn parse_hash(hash_hex: &str) -> Result<[u8; 32], (StatusCode, Json<ErrorResponse>)> {
@@ -479,6 +523,180 @@ async fn head_object(
     }
 }
 
+#[derive(Deserialize)]
+struct PutKeyParams {
+    /// Absent means the object never expires.
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct PutKeyResponse {
+    key: String,
+    size: u64,
+    created_at: u64,
+    /// Milliseconds since the epoch, 0 for never.
+    expires_at: u64,
+    /// Servers holding the object when this was sent. The rest follow.
+    copies: usize,
+}
+
+fn key_error(e: KeyError) -> axum::response::Response {
+    match e {
+        KeyError::NotFound => err(StatusCode::NOT_FOUND, "no such key").into_response(),
+        KeyError::Unavailable(m) => err(StatusCode::SERVICE_UNAVAILABLE, m).into_response(),
+        KeyError::Internal(m) => err(StatusCode::INTERNAL_SERVER_ERROR, m).into_response(),
+    }
+}
+
+/// Send a key command to the node loop and wait for its answer.
+async fn ask<T>(
+    state: &ApiState,
+    command: impl FnOnce(oneshot::Sender<Result<T, KeyError>>) -> KeyCommand,
+) -> Result<T, KeyError> {
+    let (reply, rx) = oneshot::channel();
+    let gone = || KeyError::Unavailable("node loop not running".into());
+    state.cmd_tx.send(ApiCommand::Key(command(reply))).await.map_err(|_| gone())?;
+    rx.await.map_err(|_| gone())?
+}
+
+/// Auth and key-name check shared by every `/v1/keys` route.
+fn check_key_request(state: &ApiState, headers: &HeaderMap, key: &str) -> Result<(), axum::response::Response> {
+    if !check_auth(headers, &state.token) {
+        return Err(err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response());
+    }
+    if !keys::is_valid_key(key) {
+        return Err(err(StatusCode::BAD_REQUEST, "key must be 1-200 characters from A-Z a-z 0-9 . _ - :").into_response());
+    }
+    Ok(())
+}
+
+async fn put_key(
+    State(state): State<ApiState>,
+    Path(key): Path<String>,
+    Query(params): Query<PutKeyParams>,
+    request: Request,
+) -> axum::response::Response {
+    if let Err(response) = check_key_request(&state, request.headers(), &key) {
+        return response;
+    }
+    metrics::HttpMetrics::inc(&state.metrics.put_requests);
+    let response = put_key_impl(&state, key, params, request).await;
+    if response.status() != StatusCode::CREATED {
+        metrics::HttpMetrics::inc(&state.metrics.put_errors);
+    }
+    response
+}
+
+async fn put_key_impl(state: &ApiState, key: String, params: PutKeyParams, request: Request) -> axum::response::Response {
+    // Ten years is plenty, and keeps the arithmetic far from overflow.
+    let ttl_ms = match params.ttl_seconds {
+        None => 0,
+        Some(s) if (1..=315_360_000).contains(&s) => s * 1000,
+        Some(_) => return err(StatusCode::BAD_REQUEST, "ttl_seconds must be between 1 and 315360000").into_response(),
+    };
+    if let Err(e) = ask(state, |reply| KeyCommand::CanWrite { reply }).await {
+        return key_error(e);
+    }
+    let (tmp_path, size) = match spool_body(state, request).await {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let result = ask(state, |reply| KeyCommand::Put { key, tmp_path: tmp_path.clone(), size, ttl_ms, reply }).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+    match result {
+        Ok((r, copies)) => {
+            metrics::HttpMetrics::add(&state.metrics.put_bytes, size);
+            let body = PutKeyResponse { key: r.key, size: r.size, created_at: r.updated_ms, expires_at: r.expires_ms, copies };
+            (StatusCode::CREATED, Json(body)).into_response()
+        }
+        Err(e) => key_error(e),
+    }
+}
+
+/// Also serves HEAD, which reports on the object without fetching it.
+async fn get_key(
+    State(state): State<ApiState>,
+    Path(key): Path<String>,
+    request: Request,
+) -> axum::response::Response {
+    if let Err(response) = check_key_request(&state, request.headers(), &key) {
+        return response;
+    }
+    let want_data = request.method() != axum::http::Method::HEAD;
+    if want_data {
+        metrics::HttpMetrics::inc(&state.metrics.get_requests);
+    } else {
+        metrics::HttpMetrics::inc(&state.metrics.head_requests);
+    }
+    let (record, handle) = match ask(&state, |reply| KeyCommand::Get { key, want_data, reply }).await {
+        Ok(v) => v,
+        Err(e) => {
+            if want_data {
+                metrics::HttpMetrics::inc(match e {
+                    KeyError::NotFound => &state.metrics.get_not_found,
+                    _ => &state.metrics.get_errors,
+                });
+            }
+            return key_error(e);
+        }
+    };
+    let body = match (handle, record.root()) {
+        (Some(h), Some(root)) => {
+            metrics::HttpMetrics::add(&state.metrics.get_bytes, h.size);
+            stream_object(h.blob_store, h.object_key, root)
+        }
+        _ => Body::empty(),
+    };
+    axum::http::Response::builder()
+        .header("content-type", "application/octet-stream")
+        .header("content-length", record.size)
+        .header("x-created-at", record.updated_ms)
+        .header("x-expires-at", record.expires_ms)
+        .body(body)
+        .unwrap_or_else(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+}
+
+async fn delete_key(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> axum::response::Response {
+    if let Err(response) = check_key_request(&state, &headers, &key) {
+        return response;
+    }
+    metrics::HttpMetrics::inc(&state.metrics.delete_requests);
+    // Look it up first: this node may not have heard of it yet.
+    let result = match ask(&state, |reply| KeyCommand::Get { key: key.clone(), want_data: false, reply }).await {
+        Ok(_) => ask(&state, |reply| KeyCommand::Delete { key, reply }).await.map(|_| ()),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => {
+            if matches!(e, KeyError::NotFound) {
+                metrics::HttpMetrics::inc(&state.metrics.delete_not_found);
+            }
+            key_error(e)
+        }
+    }
+}
+
+/// Whether this node can take replicated writes right now. For a load
+/// balancer or the calling app; `/healthz` only says the process is up.
+async fn readyz(State(state): State<ApiState>, headers: HeaderMap) -> axum::response::Response {
+    if !check_auth(&headers, &state.token) {
+        return err(StatusCode::UNAUTHORIZED, "missing or bad bearer token").into_response();
+    }
+    let (reply, rx) = oneshot::channel();
+    if state.cmd_tx.send(ApiCommand::Key(KeyCommand::Ready { reply })).await.is_err() {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response();
+    }
+    match rx.await {
+        Ok(r) => (if r.ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE }, Json(r)).into_response(),
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "node loop not running").into_response(),
+    }
+}
+
 async fn healthz() -> &'static str {
     "ok"
 }
@@ -573,6 +791,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/metrics", get(metrics_handler))
         .route("/v1/objects", post(put_object))
         .route("/v1/objects/:hash", get(get_object).head(head_object).delete(delete_object))
+        .route("/v1/keys/:key", put(put_key).get(get_key).delete(delete_key))
+        .route("/readyz", get(readyz))
         .route("/v1/datasets", get(list_datasets))
         .route("/v1/datasets/:name", get(dataset_status))
         // No size cap on objects stored through this API (see PutObject) —

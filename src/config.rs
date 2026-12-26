@@ -29,6 +29,17 @@ pub struct DatasetDescriptor {
     pub writer_verify_key_hex: String,
 }
 
+/// One planned admin-key change: the key before it vouching for the one after.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdminRotation {
+    /// Config version the change took effect at. Kept because the signature
+    /// covers it, and the config's own version moves on with every edit.
+    pub version: u64,
+    pub new_admin_verify_key_hex: String,
+    /// By the previous admin key, over `rotation_message`.
+    pub signature_hex: String,
+}
+
 /// The full cluster config: the shared swarm (pre-shared network) key, and
 /// the list of every node allowed to join. This whole struct is what gets
 /// replicated between nodes — see `protocol::ConfigSync`.
@@ -64,19 +75,26 @@ pub struct ClusterConfig {
     /// existed still loads fine, with an empty dataset list.
     #[serde(default)]
     pub datasets: Vec<DatasetDescriptor>,
+    /// Refuse every peer not in `peers`, even one holding the swarm key. Set
+    /// by `remove-peer`: a removed server still has that key, and could
+    /// otherwise reconnect under a new identity. Left out of the file while
+    /// false so configs signed before this field existed still verify.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub members_only: bool,
     /// Hex-encoded ed25519 signature over the canonical bytes of this
     /// config (everything above, with `signature` itself excluded).
     #[serde(default)]
     pub signature_hex: Option<String>,
-    /// Proof that the PREVIOUS admin key authorized changing
-    /// `admin_verify_key_hex` to what it is now — a hex-encoded ed25519
-    /// signature by the *old* admin key over `rotation_message(version,
-    /// admin_verify_key_hex)` (see `sign_admin_rotation`/`verify_rotation`).
-    /// `None` for a config that's never been through a planned rotation —
-    /// the common case. Checked independently of `signature_hex` (which
-    /// remains, unchanged in meaning, the *current* key's self-signature)
-    /// — see `merge_incoming`. `#[serde(default)]` so a `cluster.toml`
-    /// written before this field existed still loads fine.
+    /// Every planned admin-key change so far, oldest first, so a node that
+    /// was away for any number of them (and for whatever was changed since)
+    /// can follow them from the key it trusts to the current one — see
+    /// `verify_rotated_from`. Left out of the file while empty so configs
+    /// signed before this field existed still verify.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_rotations: Vec<AdminRotation>,
+    /// Older builds' only rotation proof, still accepted but no longer
+    /// written. It doesn't say which version it was signed for, so it only
+    /// works on the exact config the rotation produced.
     #[serde(default)]
     pub rotation_hex: Option<String>,
 }
@@ -91,10 +109,10 @@ fn rotation_message(new_version: u64, new_admin_verify_key_hex: &str) -> Vec<u8>
     format!("rym-storage-admin-rotation:v{new_version}:{new_admin_verify_key_hex}").into_bytes()
 }
 
-/// Produce the rotation proof for `cmd_admin_rotate`: called with the OLD
+/// Produce the rotation proof for `rotate_admin`: called with the OLD
 /// admin key (the one a config's current holders already trust) to
 /// authorize handing off to `new_admin_verify_key_hex` as of `new_version`.
-pub fn sign_admin_rotation(old_admin_key: &SigningKey, new_version: u64, new_admin_verify_key_hex: &str) -> String {
+fn sign_admin_rotation(old_admin_key: &SigningKey, new_version: u64, new_admin_verify_key_hex: &str) -> String {
     let msg = rotation_message(new_version, new_admin_verify_key_hex);
     let sig: Signature = old_admin_key.sign(&msg);
     hex::encode(sig.to_bytes())
@@ -176,6 +194,16 @@ impl ClusterConfig {
         vk.verify(&bytes, &sig).context("config signature invalid")
     }
 
+    /// Whether this node should talk to `peer_id` at all.
+    pub fn allows(&self, peer_id: &str) -> bool {
+        !self.members_only || self.peers.iter().any(|p| p.peer_id == peer_id)
+    }
+
+    /// How many servers the cluster has, `local` included.
+    pub fn member_count(&self, local: &str) -> usize {
+        self.peers.len() + usize::from(!self.peers.iter().any(|p| p.peer_id == local))
+    }
+
     pub fn swarm_key(&self) -> Result<[u8; 32]> {
         let raw = hex::decode(&self.swarm_key_hex).context("bad swarm key hex")?;
         raw.try_into()
@@ -199,15 +227,59 @@ impl ClusterConfig {
             .map(|d| d.writer_verify_key_hex.as_str())
     }
 
+    /// Hand the cluster over from `old_admin_key` to `new_admin_key`: bumps the
+    /// version, records the old key's proof, signs with the new key.
+    pub fn rotate_admin(&mut self, old_admin_key: &SigningKey, new_admin_key: &SigningKey) {
+        self.version += 1;
+        self.admin_verify_key_hex = hex::encode(new_admin_key.verifying_key().to_bytes());
+        self.admin_rotations.push(AdminRotation {
+            version: self.version,
+            new_admin_verify_key_hex: self.admin_verify_key_hex.clone(),
+            signature_hex: sign_admin_rotation(old_admin_key, self.version, &self.admin_verify_key_hex),
+        });
+        self.rotation_hex = None;
+        self.sign(new_admin_key);
+    }
+
+    /// Check that this config's admin key descends from `trusted_key_hex`, the
+    /// one a node at `trusted_version` holds: each key since must have been
+    /// authorized by the one before it.
+    fn verify_rotated_from(&self, trusted_key_hex: &str, trusted_version: u64) -> Result<()> {
+        if self.admin_rotations.is_empty() {
+            let proof = self
+                .rotation_hex
+                .as_deref()
+                .ok_or_else(|| anyhow!("different admin key with no rotation proof"))?;
+            return verify_admin_rotation(trusted_key_hex, proof, self.version, &self.admin_verify_key_hex);
+        }
+        // Skip the changes that led up to the key we already trust.
+        let known = self
+            .admin_rotations
+            .iter()
+            .rposition(|r| r.new_admin_verify_key_hex == trusted_key_hex)
+            .map_or(0, |i| i + 1);
+        let (mut key, mut version) = (trusted_key_hex, trusted_version);
+        for r in &self.admin_rotations[known..] {
+            if r.version <= version || r.version > self.version {
+                return Err(anyhow!("rotation at version {} is out of order", r.version));
+            }
+            verify_admin_rotation(key, &r.signature_hex, r.version, &r.new_admin_verify_key_hex)?;
+            (key, version) = (&r.new_admin_verify_key_hex, r.version);
+        }
+        if key != self.admin_verify_key_hex {
+            return Err(anyhow!("rotations don't lead to this config's admin key"));
+        }
+        Ok(())
+    }
+
     /// Merge an incoming config learned from a peer. Only replaces `self`
     /// if the incoming one is newer AND verifies against its own embedded
     /// admin key. Returns true if we adopted it.
     ///
     /// A config claiming a *different* admin key than the one this node
-    /// already trusts is only accepted if it also carries a valid rotation
-    /// proof — a signature by the OLD (currently trusted) key over this
-    /// exact new key at this exact version (see `sign_admin_rotation`,
-    /// `cmd_admin_rotate`). Without that, anyone could mint their own
+    /// already trusts is only accepted if it also carries proof that the
+    /// trusted key authorized the change, directly or through the keys in
+    /// between (see `verify_rotated_from`). Without that, anyone could mint their own
     /// keypair, build a self-consistent config around it, and have it
     /// adopted just because the version number is higher — the whole point
     /// of pinning an admin key in the first place is that a higher version
@@ -215,10 +287,8 @@ impl ClusterConfig {
     pub fn merge_incoming(&mut self, incoming: ClusterConfig) -> Result<bool> {
         if incoming.admin_verify_key_hex != self.admin_verify_key_hex {
             incoming.verify()?; // must still self-verify under the NEW key
-            let rotation_hex = incoming.rotation_hex.as_deref().ok_or_else(|| {
-                anyhow!("incoming config claims a different admin key with no rotation proof — refusing to merge")
-            })?;
-            verify_admin_rotation(&self.admin_verify_key_hex, rotation_hex, incoming.version, &incoming.admin_verify_key_hex)
+            incoming
+                .verify_rotated_from(&self.admin_verify_key_hex, self.version)
                 .context("incoming config's admin-key rotation proof is invalid — refusing to merge")?;
             if incoming.version > self.version {
                 *self = incoming;
@@ -253,7 +323,9 @@ pub fn new_cluster(admin_key: &SigningKey) -> ClusterConfig {
         admin_verify_key_hex: hex::encode(admin_key.verifying_key().to_bytes()),
         peers: Vec::new(),
         datasets: Vec::new(),
+        members_only: false,
         signature_hex: None,
+        admin_rotations: Vec::new(),
         rotation_hex: None,
     };
     cfg.sign(admin_key);
@@ -429,6 +501,95 @@ mod tests {
         forged.sign(&attacker_new_key);
 
         assert!(cfg.merge_incoming(forged).is_err());
+    }
+
+    #[test]
+    fn a_node_that_missed_rotations_catches_up_despite_later_changes() {
+        let (key_a, key_b, key_c) = (admin(), admin(), admin());
+        let original = new_cluster(&key_a);
+        let edit = |cfg: &mut ClusterConfig, key: &SigningKey| {
+            cfg.version += 1;
+            cfg.peers.push(PeerEntry { peer_id: format!("p{}", cfg.version), addr: "/ip4/1.2.3.4/tcp/1".into() });
+            cfg.sign(key);
+        };
+
+        let mut latest = original.clone();
+        latest.rotate_admin(&key_a, &key_b);
+        edit(&mut latest, &key_b);
+        let after_one = latest.clone();
+        assert!(original.clone().merge_incoming(after_one.clone()).unwrap());
+
+        latest.rotate_admin(&key_b, &key_c);
+        edit(&mut latest, &key_c);
+        for mut behind in [original.clone(), after_one] {
+            assert!(behind.merge_incoming(latest.clone()).unwrap());
+            assert_eq!((behind.version, behind.peers.len()), (4, 2));
+        }
+
+        // Set up with `join` between the two rotations: trusts B, at version 0.
+        let mut joined = original;
+        joined.admin_verify_key_hex = hex::encode(key_b.verifying_key().to_bytes());
+        joined.signature_hex = None;
+        assert!(joined.merge_incoming(latest).unwrap());
+    }
+
+    #[test]
+    fn a_rotation_history_must_link_our_key_to_the_new_one() {
+        let (key_a, key_b, key_c, attacker) = (admin(), admin(), admin(), admin());
+        let original = new_cluster(&key_a);
+        let mut genuine = original.clone();
+        genuine.rotate_admin(&key_a, &key_b);
+
+        // Each is signed properly by the key it claims, so only the history is wrong.
+        let rejected = |mut cfg: ClusterConfig, key: &SigningKey, held: &ClusterConfig| {
+            cfg.admin_verify_key_hex = hex::encode(key.verifying_key().to_bytes());
+            cfg.sign(key);
+            assert!(held.clone().merge_incoming(cfg).is_err());
+        };
+
+        // A genuine history with the attacker's key on the end, vouched for by nobody.
+        let mut cfg = genuine.clone();
+        cfg.version += 1;
+        rejected(cfg.clone(), &attacker, &original);
+        // ... or vouched for only by the attacker.
+        cfg.rotate_admin(&attacker, &attacker);
+        rejected(cfg, &attacker, &original);
+        // The genuine proof, edited to name the attacker's key.
+        let mut cfg = genuine.clone();
+        cfg.admin_rotations[0].new_admin_verify_key_hex = hex::encode(attacker.verifying_key().to_bytes());
+        rejected(cfg, &attacker, &original);
+        // A missing link.
+        let mut cfg = genuine.clone();
+        cfg.rotate_admin(&key_b, &key_c);
+        cfg.admin_rotations.remove(0);
+        rejected(cfg, &key_c, &original);
+        // The proof moved to another version.
+        let mut cfg = genuine.clone();
+        cfg.version = 9;
+        cfg.admin_rotations[0].version = 9;
+        rejected(cfg, &key_b, &original);
+        // The retired key can't take the cluster back.
+        let mut cfg = genuine.clone();
+        cfg.rotate_admin(&key_a, &attacker);
+        rejected(cfg, &attacker, &genuine);
+    }
+
+    #[test]
+    fn rotation_history_is_unwritten_until_there_is_one() {
+        let cfg = new_cluster(&admin());
+        assert!(!toml::to_string(&cfg).unwrap().contains("admin_rotations"), "would break existing signatures");
+    }
+
+    #[test]
+    fn members_only_is_off_and_unwritten_by_default() {
+        let key = admin();
+        let mut cfg = new_cluster(&key);
+        assert!(!toml::to_string(&cfg).unwrap().contains("members_only"), "would break existing signatures");
+        assert!(cfg.allows("stranger"));
+        cfg.peers.push(PeerEntry { peer_id: "p".into(), addr: "/ip4/1.2.3.4/tcp/1".into() });
+        cfg.members_only = true;
+        assert!(cfg.allows("p") && !cfg.allows("stranger"));
+        assert_eq!((cfg.member_count("p"), cfg.member_count("me")), (1, 2));
     }
 
     #[test]
